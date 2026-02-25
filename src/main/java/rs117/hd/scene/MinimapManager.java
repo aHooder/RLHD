@@ -80,7 +80,7 @@ public class MinimapManager {
 
 
 	public void prepareScene(SceneContext sceneContext) {
-		if (!api.isSubscribed(HdEvent.EVENT_MINIMAP)) return;
+		if (!api.hasSubscriberFor(HdEvent.MINIMAP)) return;
 
 		if (sceneContext.minimapTilePaintColors == null) {
 			sceneContext.minimapTilePaintColors = new int[MAX_Z][EXTENDED_SCENE_SIZE][EXTENDED_SCENE_SIZE][8];
@@ -200,9 +200,7 @@ public class MinimapManager {
 				materials[3] = groundMaterial.getRandomMaterial(tileZ, baseX + tileX + 1, baseY + tileY + 1);
 			}
 			// TODO: Combine the material into the color here
-		}
-		else
-		{
+		} else {
 			// TODO: Roughly match what the shader does with waterType parameters to produce the water color
 			Arrays.fill(colors, ColorUtils.srgbToPackedHsl(waterType.surfaceColor));
 			Arrays.fill(materials, getWater(waterType));
@@ -272,7 +270,6 @@ public class MinimapManager {
 			int textureId;
 
 			WaterType waterType;
-
 
 
 			boolean isOverlay = ProceduralGenerator.isOverlayFace(tile, face);
@@ -380,7 +377,6 @@ public class MinimapManager {
 	}
 
 
-
 	public void applyLighting(SceneContext sceneContext) {
 		if (sceneContext.minimapTilePaintColors == null) {
 			sceneContext.minimapTilePaintColors = new int[MAX_Z][EXTENDED_SCENE_SIZE][EXTENDED_SCENE_SIZE][8];
@@ -476,25 +472,25 @@ public class MinimapManager {
 		}
 
 
-		sendApiMessage(minimapTilePaintColorsLighting,minimapTileModelColorsLighting);
+		sendApiMessage(minimapTilePaintColorsLighting, minimapTileModelColorsLighting);
 
 		updateMinimapLighting = false;
 	}
 
 	private void sendApiMessage(int[][][][] minimapTilePaintColorsLighting, int[][][][][] minimapTileModelColorsLighting) {
-		if (!api.isSubscribed(HdEvent.EVENT_MINIMAP)) {
+		if (!api.hasSubscriberFor(HdEvent.MINIMAP)) {
 			return;
 		}
 
 		Map<String, Object> payload = new HashMap<>();
 		payload.put("paintColors", minimapTilePaintColorsLighting);
 		payload.put("modelColors", minimapTileModelColorsLighting);
-		eventBus.post(new PluginMessage("117hd", HdEvent.EVENT_MINIMAP.getEventName(), payload));
+		eventBus.post(new PluginMessage("117hd", HdEvent.MINIMAP.getEventName(), payload));
 	}
 
 	@Subscribe
 	public void onHdSubscribe(HdSubscribe event) {
-		if (event.getEvent() == HdEvent.EVENT_MINIMAP) {
+		if (event.getEvent() == HdEvent.MINIMAP) {
 			clientThread.invoke(() -> {
 				startUp();
 				SceneContext sceneContext = plugin.getSceneContext();
@@ -509,7 +505,7 @@ public class MinimapManager {
 
 	@Subscribe
 	public void onHdUnsubscribe(HdUnsubscribe event) {
-		if (event.getEvent() == HdEvent.EVENT_MINIMAP) {
+		if (event.getEvent() == HdEvent.MINIMAP) {
 			SceneContext sceneContext = plugin.getSceneContext();
 			if (sceneContext != null) {
 				clear(sceneContext);
@@ -535,7 +531,7 @@ public class MinimapManager {
 	 * @param sceneContext the scene context
 	 */
 	public void updateMinimapLighting(SceneContext sceneContext) {
-		if (!api.isSubscribed(HdEvent.EVENT_MINIMAP)) return;
+		if (!api.hasSubscriberFor(HdEvent.MINIMAP)) return;
 
 		boolean ambientStrengthChanged = environmentManager.currentAmbientStrength != previousAmbientStrength;
 		boolean ambientColorChanged = !Arrays.equals(environmentManager.currentAmbientColor, previousAmbientColor);
@@ -554,5 +550,4 @@ public class MinimapManager {
 			System.arraycopy(environmentManager.currentDirectionalColor, 0, previousDirectionalColor, 0, 3);
 		}
 	}
-
 }

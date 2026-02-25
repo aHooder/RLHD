@@ -609,9 +609,12 @@ public class SceneManager {
 				}
 			}
 		}
-		minimapManager.prepareScene(nextSceneContext);
 		long roofsTime = sw.elapsed(TimeUnit.MILLISECONDS);
 		log.debug("swapScene - Roofs: {} ms", roofsTime);
+
+		minimapManager.prepareScene(nextSceneContext);
+		long minimapTime = sw.elapsed(TimeUnit.MILLISECONDS);
+		log.debug("swapScene - Minimap: {} ms", minimapTime - roofsTime);
 
 		// Handle object spawns that must be processed on the client thread
 		loadSceneLightsTask.waitForCompletion();
@@ -622,7 +625,7 @@ public class SceneManager {
 		nextSceneContext.lightSpawnsToHandleOnClientThread.clear();
 
 		long lightsTime = sw.elapsed(TimeUnit.MILLISECONDS);
-		log.debug("swapScene - Lights: {} ms", lightsTime - roofsTime);
+		log.debug("swapScene - Lights: {} ms", lightsTime - minimapTime);
 
 		long sceneUploadTimeStart = sw.elapsed(TimeUnit.NANOSECONDS);
 		int blockingCount = root.sceneLoadGroup.getPendingCount();

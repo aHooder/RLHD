@@ -547,8 +547,6 @@ public class HdPlugin extends Plugin {
 
 				SKIP_GL_ERROR_CHECKS = false;
 				GL_CAPS = GL.createCapabilities();
-				lwjglInitialized = true;
-
 				useLowMemoryMode = config.lowMemoryMode();
 				BUFFER_GROWTH_MULTIPLIER = useLowMemoryMode ? 1.333f : 2;
 
@@ -592,6 +590,9 @@ public class HdPlugin extends Plugin {
 						return true;
 					}
 				}
+
+				lwjglInitialized = true;
+				checkGLErrors();
 
 				MAX_TEXTURE_UNITS = glGetInteger(GL_MAX_TEXTURE_IMAGE_UNITS); // Not the fixed pipeline MAX_TEXTURE_UNITS
 				if (MAX_TEXTURE_UNITS < TEXTURE_UNIT_COUNT)
@@ -750,6 +751,7 @@ public class HdPlugin extends Plugin {
 				destroySceneFbo();
 				destroyShadowMapFbo();
 				destroyTiledLightingFbo();
+
 				if (renderer != null) {
 					eventBus.unregister(renderer);
 					renderer.destroy();
