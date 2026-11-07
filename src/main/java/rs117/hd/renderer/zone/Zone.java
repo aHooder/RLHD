@@ -56,6 +56,7 @@ public class Zone implements Destructible {
 	// modelIdx: int16
 	// uvw: float16 vec3
 	// texturedFaceIdx: int32 (windingReversed << 31 | modelface << 30 | idx)
+	// Split-index experiment keeps this stride, with the two index fields replaced by padding.
 	public static final int ZONE_VERTEX_NUM_BYTES = 24;
 	public static final int ZONE_VERTEX_NUM_INTS = ZONE_VERTEX_NUM_BYTES / Integer.BYTES;
 	public static final int TEXTURE_FACE_IS_WINDING_REVERSED = 1 << 31;
@@ -108,6 +109,7 @@ public class Zone implements Destructible {
 	@Nullable
 	public GLBuffer vboO, vboA, vboM;
 	public GLShaderStorage tboF, tboM;
+	VertexIndexBuffers indicesO, indicesA;
 
 	public boolean initialized; // whether the zone vao and vbos are ready
 	public boolean cull; // whether the zone is queued for deletion
@@ -160,14 +162,24 @@ public class Zone implements Destructible {
 
 		if (o != null) {
 			vboO = o;
+			if (HdPlugin.configSplitVertexIndices) {
+				indicesO = new VertexIndexBuffers("Zone::Opaque", GL_STATIC_DRAW, 0);
+				indicesO.initialize(o.size);
+				indicesO.map();
+			}
 			glVao = glGenVertexArrays();
-			setupVao(glVao, o.id, vboM.id);
+			setupVao(glVao, o.id, vboM.id, indicesO);
 		}
 
 		if (a != null) {
 			vboA = a;
+			if (HdPlugin.configSplitVertexIndices) {
+				indicesA = new VertexIndexBuffers("Zone::Alpha", GL_STATIC_DRAW, 0);
+				indicesA.initialize(a.size);
+				indicesA.map();
+			}
 			glVaoA = glGenVertexArrays();
-			setupVao(glVaoA, a.id, vboM.id);
+			setupVao(glVaoA, a.id, vboM.id, indicesA);
 		}
 
 		tboF = f;
@@ -193,6 +205,11 @@ public class Zone implements Destructible {
 
 	@Override
 	public void destroy() {
+		if (indicesO != null)
+			indicesO.destroy();
+		if (indicesA != null)
+			indicesA.destroy();
+		indicesO = indicesA = null;
 		if (vboO != null) {
 			vboO.destroy();
 			vboO = null;
@@ -272,6 +289,10 @@ public class Zone implements Destructible {
 
 	public void unmap() {
 		assert client.isClientThread();
+		if (indicesO != null)
+			indicesO.unmap();
+		if (indicesA != null)
+			indicesA.unmap();
 
 		if (vboO != null)
 			vboO.unmap();
@@ -291,7 +312,7 @@ public class Zone implements Destructible {
 		}
 	}
 
-	private void setupVao(int vao, int buffer, int metadata) {
+	private void setupVao(int vao, int buffer, int metadata, VertexIndexBuffers indices) {
 		glBindVertexArray(vao);
 		glBindBuffer(GL_ARRAY_BUFFER, buffer);
 
@@ -300,16 +321,22 @@ public class Zone implements Destructible {
 		glVertexAttribPointer(0, 4, GL_SHORT, false, ZONE_VERTEX_NUM_BYTES, 0);
 
 		// UVs (u, v, w)
-		glEnableVertexAttribArray(1);
-		glVertexAttribPointer(1, 4, GL_HALF_FLOAT, false, ZONE_VERTEX_NUM_BYTES, 14);
+		int uvAttribute = indices == null ? 1 : 3;
+		glEnableVertexAttribArray(uvAttribute);
+		glVertexAttribPointer(uvAttribute, indices == null ? 4 : 3, GL_HALF_FLOAT, false, ZONE_VERTEX_NUM_BYTES, 14);
 
 		// Normals + modelIdx (nx, ny, nz, modelIdx)
-		glEnableVertexAttribArray(2);
-		glVertexAttribPointer(2, 4, GL_SHORT, false, ZONE_VERTEX_NUM_BYTES, 6);
+		int normalAttribute = indices == null ? 2 : 4;
+		glEnableVertexAttribArray(normalAttribute);
+		glVertexAttribPointer(normalAttribute, indices == null ? 4 : 3, GL_SHORT, false, ZONE_VERTEX_NUM_BYTES, 6);
 
 		// TextureFaceIdx
-		glEnableVertexAttribArray(3);
-		glVertexAttribIPointer(3, 1, GL_INT, ZONE_VERTEX_NUM_BYTES, 20);
+		if (indices == null) {
+			glEnableVertexAttribArray(3);
+			glVertexAttribIPointer(3, 1, GL_INT, ZONE_VERTEX_NUM_BYTES, 20);
+		} else {
+			indices.bind();
+		}
 
 		glBindBuffer(GL_ARRAY_BUFFER, metadata);
 

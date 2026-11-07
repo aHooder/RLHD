@@ -1532,6 +1532,17 @@ public interface HdPluginConfig extends Config
 		return DefaultBoolean.DEFAULT;
 	}
 
+	String KEY_SPLIT_VERTEX_INDICES = "experimentalSplitVertexIndices";
+	@ConfigItem(
+		keyName = KEY_SPLIT_VERTEX_INDICES,
+		name = "Separate vertex index buffers",
+		description = "Zone Renderer experiment: fetch texture-face and model indices from separate vertex buffers. Restarts the renderer.",
+		section = technicalSettings
+	)
+	default boolean splitVertexIndices() {
+		return false;
+	}
+
 	String KEY_STORAGE_BUFFERS = "experimentalStorageBuffers";
 	@ConfigItem(
 		keyName = KEY_STORAGE_BUFFERS,

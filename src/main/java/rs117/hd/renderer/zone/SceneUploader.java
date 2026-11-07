@@ -150,6 +150,7 @@ public class SceneUploader implements AutoCloseable {
 
 	private final GpuIntBuffer zoneVboO = new GpuIntBuffer(false);
 	private final GpuIntBuffer zoneVboA = new GpuIntBuffer(false);
+	private VertexIndexBuffers zoneIndicesO, zoneIndicesA;
 	private final GpuIntBuffer zoneTboF = new GpuIntBuffer(false);
 	private final GpuIntBuffer zoneTboM = new GpuIntBuffer(false);
 
@@ -168,6 +169,7 @@ public class SceneUploader implements AutoCloseable {
 	}
 
 	public void clear() {
+		zoneIndicesO = zoneIndicesA = null;
 		tiles = null;
 		settings = null;
 		roofs = null;
@@ -220,6 +222,8 @@ public class SceneUploader implements AutoCloseable {
 	}
 
 	public void uploadZone(ZoneSceneContext ctx, Zone zone, int mzx, int mzz) throws InterruptedException {
+		zoneIndicesO = zone.indicesO;
+		zoneIndicesA = zone.indicesA;
 		zone.minX = zone.minZ = 0;
 		zone.maxX = zone.maxZ = CHUNK_SIZE * LOCAL_TILE_SIZE;
 		zone.minY = Integer.MAX_VALUE;
@@ -283,6 +287,13 @@ public class SceneUploader implements AutoCloseable {
 				uploadZoneGapFillers(ctx, mzx, mzz, vb, fb);
 			zone.levelOffsets[Zone.LEVEL_GAP_FILLER] = vb.position();
 		}
+	}
+
+	private void setStaticIndexBuffers(GpuIntBuffer opaque, GpuIntBuffer alpha) {
+		if (opaque == zoneVboO && zoneIndicesO != null)
+			writeCache.opaque.setIndexBuffers(zoneIndicesO.faces.mapped().intView(), zoneIndicesO.models.mapped().intView());
+		if (writeCache.useAlphaBuffer && alpha == zoneVboA && zoneIndicesA != null)
+			writeCache.alpha.setIndexBuffers(zoneIndicesA.faces.mapped().intView(), zoneIndicesA.models.mapped().intView());
 	}
 
 	private void uploadZoneLevel(
@@ -918,6 +929,7 @@ public class SceneUploader implements AutoCloseable {
 		if (writeCache == null)
 			writeCache = new VertexWriteCache.Collection();
 		writeCache.setOutputBuffers(opaqueBuffer, opaqueBuffer, textureBuffer);
+		setStaticIndexBuffers(opaqueBuffer, opaqueBuffer);
 
 		int swColor = paint.getSwColor();
 		int seColor = paint.getSeColor();
@@ -1249,6 +1261,7 @@ public class SceneUploader implements AutoCloseable {
 		if (writeCache == null)
 			writeCache = new VertexWriteCache.Collection();
 		writeCache.setOutputBuffers(opaqueBuffer, opaqueBuffer, textureBuffer);
+		setStaticIndexBuffers(opaqueBuffer, opaqueBuffer);
 
 		final int[] triangleTextures = model.getTriangleTextureId();
 		boolean isFallbackWater = false;
@@ -1638,6 +1651,7 @@ public class SceneUploader implements AutoCloseable {
 		if (writeCache == null)
 			writeCache = new VertexWriteCache.Collection();
 		writeCache.setOutputBuffers(opaqueBuffer, alphaBuffer, textureBuffer);
+		setStaticIndexBuffers(opaqueBuffer, alphaBuffer);
 
 		final int faceCount = model.getFaceCount();
 		final int vertexCount = model.getVerticesCount();
@@ -2326,6 +2340,11 @@ public class SceneUploader implements AutoCloseable {
 		if (writeCache == null)
 			writeCache = new VertexWriteCache.Collection();
 		writeCache.setOutputBuffers(opaqueView.vbo, alphaView.vbo, opaqueView.tboF, alphaView.tboF);
+		if (opaqueView.faceIndices != null) {
+			writeCache.opaque.setIndexBuffers(opaqueView.faceIndices.getBuffer(), opaqueView.modelIndices.getBuffer());
+			if (writeCache.useAlphaBuffer)
+				writeCache.alpha.setIndexBuffers(alphaView.faceIndices.getBuffer(), alphaView.modelIndices.getBuffer());
+		}
 
 		final int[] indices1 = model.getFaceIndices1();
 		final int[] indices2 = model.getFaceIndices2();
@@ -2522,6 +2541,7 @@ public class SceneUploader implements AutoCloseable {
 		if (writeCache == null)
 			writeCache = new VertexWriteCache.Collection();
 		writeCache.setOutputBuffers(vb, vb, fb);
+		setStaticIndexBuffers(vb, vb);
 
 		int basex = (mzx - (ctx.sceneOffset >> 3)) << 10;
 		int basez = (mzz - (ctx.sceneOffset >> 3)) << 10;

@@ -16,6 +16,7 @@ import static rs117.hd.utils.MathUtils.*;
 @Slf4j
 public final class VertexWriteCache {
 	private IntBuffer outputBuffer;
+	private IntBuffer faceIndices, modelIndices;
 	private int outputOffset;
 
 	private final String name;
@@ -36,6 +37,7 @@ public final class VertexWriteCache {
 
 	public void setOutputBuffer(IntBuffer outputBuffer) {
 		this.outputBuffer = outputBuffer;
+		faceIndices = modelIndices = null;
 		outputOffset = 0;
 		stagingPosition = 0;
 		stagingBuffer = PooledArrayType.INT.ensureCapacity(stagingBuffer, initialCapacity);
@@ -46,8 +48,14 @@ public final class VertexWriteCache {
 		outputOffset = view.getPositionOffsetInts();
 	}
 
+	void setIndexBuffers(IntBuffer faces, IntBuffer models) {
+		faceIndices = faces;
+		modelIndices = models;
+	}
+
 	private void release(){
 		flush();
+		faceIndices = modelIndices = null;
 
 		if (stagingBuffer != null)
 			PooledArrayType.INT.release(stagingBuffer);
@@ -248,6 +256,15 @@ public final class VertexWriteCache {
 			return;
 
 		try {
+			if (faceIndices != null) {
+				for (int i = 0; i < stagingPosition; i += ZONE_VERTEX_NUM_INTS) {
+					faceIndices.put(stagingBuffer[i + 5]);
+					modelIndices.put((short) stagingBuffer[i + 3]);
+					// Retain the original stride as padding to isolate the stream-layout experiment.
+					stagingBuffer[i + 3] &= 0xFFFF0000;
+					stagingBuffer[i + 5] = 0;
+				}
+			}
 			outputBuffer.put(stagingBuffer, 0, stagingPosition);
 		} catch (Exception e) {
 			log.error("Failed to flush vertex write cache {} written: {} remaining: {}", name, stagingPosition, outputBuffer.remaining(), e);

@@ -12,6 +12,7 @@
 #include SHADER_TYPE
 #include LEGACY_RENDERER
 #include ZONE_RENDERER
+#include SPLIT_VERTEX_INDICES
 
 // Any changes here may need to be reflected in OpenCL's constants.cl
 // They are kept separate to avoid accidentally breaking OpenCL compatibility

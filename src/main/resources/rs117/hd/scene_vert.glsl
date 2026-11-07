@@ -53,9 +53,16 @@
 layout (location = 0) in vec3 vPosition;
 
 #if ZONE_RENDERER
+    #if SPLIT_VERTEX_INDICES
+    layout (location = 1) in int vPackedTextureFace;
+    layout (location = 2) in int vModelIdx;
+    layout (location = 3) in vec3 vUv;
+    layout (location = 4) in vec3 vNormal;
+    #else
     layout (location = 1) in vec4 vUv;
     layout (location = 2) in vec4 vNormal;
     layout (location = 3) in int vPackedTextureFace;
+    #endif
     layout (location = 6) in int vWorldViewId;
     layout (location = 7) in ivec2 vSceneBase;
     #if DITHER_FADE
@@ -121,7 +128,11 @@ layout (location = 0) in vec3 vPosition;
         vec3 sceneOffset = vec3(vSceneBase.x, 0, vSceneBase.y);
         ModelData modelData;
 
+        #if SPLIT_VERTEX_INDICES
+        int modelIdx = vModelIdx;
+        #else
         int modelIdx = int(vNormal.w);
+        #endif
         if (modelIdx > 0) {
             modelData = getModelData(modelIdx);
             #if DITHER_FADE

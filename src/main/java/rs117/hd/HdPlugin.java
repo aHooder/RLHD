@@ -357,6 +357,7 @@ public class HdPlugin extends Plugin {
 	public static boolean SUPPORTS_INDIRECT_DRAW;
 	public static boolean SUPPORTS_MULTI_INDIRECT_DRAW;
 	public static boolean SUPPORTS_STORAGE_BUFFERS;
+	public static boolean configSplitVertexIndices;
 	public static boolean SUPPORTS_SHADER_STORAGE;
 
 	public Canvas canvas;
@@ -628,6 +629,7 @@ public class HdPlugin extends Plugin {
 					config.indirectDraw().get(NVIDIA_GPU && !APPLE);
 				SUPPORTS_MULTI_INDIRECT_DRAW = SUPPORTS_INDIRECT_DRAW && (GL_CAPS.OpenGL43 || GL_CAPS.GL_ARB_multi_draw_indirect);
 				SUPPORTS_STORAGE_BUFFERS = GL_CAPS.GL_ARB_buffer_storage && !DEBUG_MAC_OS && config.storageBuffers().get(!INTEL_GPU);
+				configSplitVertexIndices = config.splitVertexIndices();
 				SUPPORTS_SHADER_STORAGE = GL_CAPS.OpenGL43 || GL_CAPS.GL_ARB_shader_storage_buffer_object;
 
 				log.info("Starting 117 HD... (count: {})", startupCount);
@@ -1033,6 +1035,7 @@ public class HdPlugin extends Plugin {
 			.define("CENTROID_QUALIFIER", config.centroidQualifier().get(true))
 			.define("LEGACY_RENDERER", renderer instanceof LegacyRenderer)
 			.define("ZONE_RENDERER", renderer instanceof ZoneRenderer)
+			.define("SPLIT_VERTEX_INDICES", configSplitVertexIndices && renderer instanceof ZoneRenderer)
 			.define("MAX_SIMULTANEOUS_WORLD_VIEWS", 0)
 			.define("WORLD_VIEW_GETTER", "")
 			.define("NEBULA_CLUSTER_COUNT", StarField.CLUSTER_COUNT)
@@ -1974,6 +1977,7 @@ public class HdPlugin extends Plugin {
 							case KEY_LEGACY_RENDERER:
 							case KEY_INDIRECT_DRAW:
 							case KEY_STORAGE_BUFFERS:
+							case KEY_SPLIT_VERTEX_INDICES:
 							case KEY_SHADING_MODE:
 								restartPlugin();
 								// since we'll be restarting the plugin anyway, skip pending changes

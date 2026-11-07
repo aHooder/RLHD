@@ -6,6 +6,7 @@ import java.util.Arrays;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 import org.lwjgl.system.MemoryStack;
+import rs117.hd.HdPlugin;
 import rs117.hd.utils.CommandBuffer;
 import rs117.hd.utils.Destructible;
 import rs117.hd.utils.buffer.GLBuffer;
@@ -42,6 +43,8 @@ public class DynamicModelVAO implements Destructible {
 
 	private final GLBuffer vboRender;
 	private final GLBuffer vboStaging;
+	private final VertexIndexBuffers indicesRender, indicesStaging;
+	private final GLMappedBufferIntWriter faceIndexWriter, modelIndexWriter;
 	private final GLBuffer stubMetadata;
 	private final GLShaderStorage tboF;
 	private final GLShaderStorage tboM;
@@ -90,6 +93,16 @@ public class DynamicModelVAO implements Destructible {
 		}
 		this.stubMetadata = new GLBuffer("DynamicModel::Metadata", GL_ARRAY_BUFFER, GL_STATIC_DRAW);
 		this.vboWriter = new GLMappedBufferIntWriter(this.vboStaging);
+		if (HdPlugin.configSplitVertexIndices) {
+			indicesRender = new VertexIndexBuffers("DynamicModel::" + name, useStagingBuffer ? GL_STATIC_DRAW : GL_STREAM_DRAW, 0);
+			indicesStaging = useStagingBuffer ?
+				new VertexIndexBuffers("DynamicModel::Staging::" + name, GL_STREAM_DRAW, storageFlags) : indicesRender;
+			faceIndexWriter = new GLMappedBufferIntWriter(indicesStaging.faces);
+			modelIndexWriter = new GLMappedBufferIntWriter(indicesStaging.models);
+		} else {
+			indicesRender = indicesStaging = null;
+			faceIndexWriter = modelIndexWriter = null;
+		}
 
 		this.tboF = new GLShaderStorage(
 			"DynamicModel::TexturedFaces::" + name,
@@ -114,6 +127,11 @@ public class DynamicModelVAO implements Destructible {
 		tboF.initialize(INITIAL_SIZE, SHADER_STORAGE_BUFFER_TEXTURED_FACES, TEXTURE_UNIT_TEXTURED_FACES);
 		tboM.initialize(INITIAL_SIZE, SHADER_STORAGE_BUFFER_MODEL_DATA, TEXTURE_UNIT_MODEL_DATA);
 		vboRender.initialize(INITIAL_SIZE);
+		if (indicesRender != null) {
+			indicesRender.initialize(INITIAL_SIZE);
+			if (indicesStaging != indicesRender)
+				indicesStaging.initialize(INITIAL_SIZE);
+		}
 		if (vboRender != vboStaging)
 			vboStaging.initialize(INITIAL_SIZE);
 
@@ -139,16 +157,22 @@ public class DynamicModelVAO implements Destructible {
 		glVertexAttribPointer(0, 4, GL_HALF_FLOAT, false, ZONE_VERTEX_NUM_BYTES, 0);
 
 		// UVs (u, v, w)
-		glEnableVertexAttribArray(1);
-		glVertexAttribPointer(1, 4, GL_HALF_FLOAT, false, ZONE_VERTEX_NUM_BYTES, 14);
+		int uvAttribute = indicesRender == null ? 1 : 3;
+		glEnableVertexAttribArray(uvAttribute);
+		glVertexAttribPointer(uvAttribute, indicesRender == null ? 4 : 3, GL_HALF_FLOAT, false, ZONE_VERTEX_NUM_BYTES, 14);
 
 		// Normals + modelIdx (nx, ny, nz, modelIdx)
-		glEnableVertexAttribArray(2);
-		glVertexAttribPointer(2, 4, GL_SHORT, false, ZONE_VERTEX_NUM_BYTES, 6);
+		int normalAttribute = indicesRender == null ? 2 : 4;
+		glEnableVertexAttribArray(normalAttribute);
+		glVertexAttribPointer(normalAttribute, indicesRender == null ? 4 : 3, GL_SHORT, false, ZONE_VERTEX_NUM_BYTES, 6);
 
 		// TextureFaceIdx
-		glEnableVertexAttribArray(3);
-		glVertexAttribIPointer(3, 1, GL_INT, ZONE_VERTEX_NUM_BYTES, 20);
+		if (indicesRender == null) {
+			glEnableVertexAttribArray(3);
+			glVertexAttribIPointer(3, 1, GL_INT, ZONE_VERTEX_NUM_BYTES, 20);
+		} else {
+			indicesRender.bind();
+		}
 
 		glBindBuffer(GL_ARRAY_BUFFER, stubMetadata.id);
 
@@ -177,6 +201,12 @@ public class DynamicModelVAO implements Destructible {
 			vboRender.orphan();
 
 		vboWriter.map(false);
+		if (indicesRender != null) {
+			indicesRender.faces.orphan();
+			indicesRender.models.orphan();
+			faceIndexWriter.map(false);
+			modelIndexWriter.map(false);
+		}
 		tboFWriter.map(false);
 		tboMWriter.map(false);
 
@@ -186,21 +216,45 @@ public class DynamicModelVAO implements Destructible {
 
 	synchronized void unmap() {
 		final int renderVBOId = vboRender.id;
+		final int faceVBOId = indicesRender == null ? 0 : indicesRender.faces.id;
+		final int modelVBOId = indicesRender == null ? 0 : indicesRender.models.id;
 		vboWriter.flush();
+		if (indicesRender != null) {
+			faceIndexWriter.flush();
+			modelIndexWriter.flush();
+		}
 		tboFWriter.flush();
 		tboMWriter.flush();
 
 		if (pendingCopyCount > 0)
 			vboStaging.copyMultiTo(vboRender, pendingCopySrcOffsets, pendingCopyDstOffsets, pendingCopyNumBytes, pendingCopyCount);
+		if (indicesRender != null && pendingCopyCount > 0) {
+			// Both side streams use the same vertex order and compaction as the main VBO.
+			for (int i = 0; i < pendingCopyCount; i++) {
+				pendingCopySrcOffsets[i] /= ZONE_VERTEX_NUM_INTS;
+				pendingCopyDstOffsets[i] /= ZONE_VERTEX_NUM_INTS;
+				pendingCopyNumBytes[i] /= ZONE_VERTEX_NUM_INTS;
+			}
+			indicesStaging.faces.copyMultiTo(indicesRender.faces, pendingCopySrcOffsets, pendingCopyDstOffsets, pendingCopyNumBytes, pendingCopyCount);
+			indicesStaging.models.copyMultiTo(indicesRender.models, pendingCopySrcOffsets, pendingCopyDstOffsets, pendingCopyNumBytes, pendingCopyCount);
+		}
 		pendingCopyCount = 0;
 
-		if (renderVBOId != vboRender.id)
+		if (renderVBOId != vboRender.id || indicesRender != null &&
+			(faceVBOId != indicesRender.faces.id || modelVBOId != indicesRender.models.id))
 			bindRenderVAO();
 		isMapped = false;
 	}
 
 	@Override
 	public void destroy() {
+		if (indicesRender != null) {
+			faceIndexWriter.destroy();
+			modelIndexWriter.destroy();
+			indicesRender.destroy();
+			if (indicesStaging != indicesRender)
+				indicesStaging.destroy();
+		}
 		vboWriter.destroy();
 		tboFWriter.destroy();
 		tboMWriter.destroy();
@@ -248,6 +302,10 @@ public class DynamicModelVAO implements Destructible {
 		if (view == null)
 			view = new View();
 		view.vbo = vboWriter.reserve(faceCount * 3 * ZONE_VERTEX_NUM_INTS);
+		if (indicesRender != null) {
+			view.faceIndices = faceIndexWriter.reserve(faceCount * 3);
+			view.modelIndices = modelIndexWriter.reserve(faceCount * 3);
+		}
 		view.tboF = tboFWriter.reserve(faceCount * MODEL_FACE_NUM_INTS);
 		view.tboM = tboMWriter.reserve(MODEL_DATA_NUM_INTS);
 		view.vao = vao;
@@ -271,6 +329,7 @@ public class DynamicModelVAO implements Destructible {
 
 		// Clear ReservedViews before returning to pool
 		view.vbo = null;
+		view.faceIndices = view.modelIndices = null;
 		view.tboF = null;
 		view.tboM = null;
 		view.tboFBuffer = null;
@@ -390,6 +449,7 @@ public class DynamicModelVAO implements Destructible {
 
 	public final class View {
 		public ReservedView vbo;
+		public ReservedView faceIndices, modelIndices;
 		public ReservedView tboF;
 		public ReservedView tboM;
 		public int vao;
