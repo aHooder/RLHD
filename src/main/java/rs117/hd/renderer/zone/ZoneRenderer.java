@@ -1154,9 +1154,6 @@ public class ZoneRenderer implements Renderer {
 					sceneCmd.SetShader(sceneDiscardProgram);
 					sceneCmd.Disable(GL_BLEND);
 					sceneCmd.Disable(GL_CULL_FACE);
-				} else if (plugin.configDitherFade) {
-					// Without discard, dither fading writes zero alpha, which relies on blending
-					sceneCmd.Enable(GL_BLEND);
 				} else {
 					sceneCmd.Disable(GL_BLEND);
 				}

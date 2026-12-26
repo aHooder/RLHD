@@ -114,7 +114,6 @@ void main() {
     #endif
 
     vec3 downDir = vec3(0, -1, 0);
-    float alphaFrac = 1.0;
 
     #if ZONE_RENDERER
         float viewZ = 1.0 - gl_FragCoord.z;
@@ -137,13 +136,9 @@ void main() {
             float threshold = smoothstep(0.0, 1.0, pow(fadeAmount, 1.35));
             float noise = interleavedGradientNoise(gl_FragCoord.xy);
 
-            if (noise < threshold) {
-                #if ALLOW_DISCARD
-                    discard;
-                #else
-                    alphaFrac = 0.0;
-                #endif
-            }
+            // Zero alpha would still write depth and hide geometry and the sky drawn afterward.
+            if (noise < threshold)
+                discard;
         }
     #endif
 
@@ -652,7 +647,6 @@ void main() {
 
     outputColor.rgb = applyColorAdjustments(outputColor.rgb);
     outputColor.rgb = applyOutputCorrection(outputColor.rgb);
-    outputColor.a *= alphaFrac;
 
     FragColor = outputColor;
 }
