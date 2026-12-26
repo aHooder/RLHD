@@ -1595,6 +1595,8 @@ public class ZoneRenderer implements Renderer {
 
 		try {
 			sceneManager.swapScene(scene);
+			if (scene.getWorldViewId() == WorldView.TOPLEVEL)
+				displacementPass.resetHistory();
 			npcDisplacementCache.clear();
 			directionalCamera.setDirty();
 		} catch (Throwable ex) {
