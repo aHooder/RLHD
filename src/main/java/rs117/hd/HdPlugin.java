@@ -86,6 +86,7 @@ import rs117.hd.config.ShadingMode;
 import rs117.hd.config.ShadowFiltering;
 import rs117.hd.config.ShadowMode;
 import rs117.hd.config.VanillaShadowMode;
+import rs117.hd.opengl.shader.ShaderCompilationBatch;
 import rs117.hd.opengl.shader.ShaderException;
 import rs117.hd.opengl.shader.ShaderIncludes;
 import rs117.hd.opengl.shader.TiledLightingShaderProgram;
@@ -94,10 +95,11 @@ import rs117.hd.opengl.uniforms.UBOGlobal;
 import rs117.hd.opengl.uniforms.UBOLights;
 import rs117.hd.opengl.uniforms.UBOSky;
 import rs117.hd.opengl.uniforms.UBOUI;
+import rs117.hd.overlays.DisplacementOverlay;
 import rs117.hd.overlays.FrameTimer;
 import rs117.hd.overlays.GammaCalibrationOverlay;
-import rs117.hd.overlays.DisplacementOverlay;
 import rs117.hd.overlays.ShadowMapOverlay;
+import rs117.hd.overlays.StartupOverlay;
 import rs117.hd.overlays.TiledLightingOverlay;
 import rs117.hd.overlays.Timer;
 import rs117.hd.renderer.Renderer;
@@ -330,6 +332,9 @@ public class HdPlugin extends Plugin {
 	private GammaCalibrationOverlay gammaCalibrationOverlay;
 
 	@Inject
+	private StartupOverlay startupOverlay;
+
+	@Inject
 	private ShadowMapOverlay shadowMapOverlay;
 
 	@Inject
@@ -519,7 +524,27 @@ public class HdPlugin extends Plugin {
 	@Getter
 	public long garbageCollectionCount;
 
+	private static class Startup {
+		int stage;
+		boolean rendererInitialized;
+		ShaderCompilationBatch compilation;
+	}
+
+	private Startup startup;
+
+	public boolean isStartingUp() {
+		return startup != null;
+	}
+
+	public void updateShaderOptimizationProgress(int pending, int total) {
+		if (!isStartingUp())
+			startupOverlay.updateOptimizationProgress(pending, total);
+	}
+
 	private int startupCount;
+	private long shaderStartupStart;
+	private long shaderStartupReady;
+	private String shaderStartupMode;
 	public int frame;
 	public double elapsedTime;
 	public double elapsedClientTime;
@@ -561,8 +586,13 @@ public class HdPlugin extends Plugin {
 			injector.injectMembers(injector.getInstance(clazz));
 
 		gson = GsonUtils.wrap(injector.getInstance(Gson.class));
+		var pending = new Startup();
+		startup = pending;
+		startupOverlay.show();
 
-		clientThread.invoke(() -> {
+		clientThread.invokeLater(() -> {
+			if (startup != pending)
+				return true;
 			try {
 				if (!textureManager.vanillaTexturesAvailable())
 					return false;
@@ -578,7 +608,6 @@ public class HdPlugin extends Plugin {
 					awtContext.configurePixelFormat(0, 0, 0);
 				}
 				awtContext.createGLContext();
-				canvas.setIgnoreRepaint(true);
 				clientJFrame = HDUtils.getJFrame(canvas);
 
 				isPluginStopPending = false;
@@ -733,64 +762,12 @@ public class HdPlugin extends Plugin {
 
 				vars.update();
 				updateCachedConfigs();
-				developerTools.activate();
 
-				setupSyncMode();
 				initializeVaos();
 				initializeUbos();
 
-				// Materials need to be initialized before compiling shader programs
-				textureManager.startUp();
-				materialManager.startUp();
-				waterTypeManager.startUp();
-				gamevalManager.startUp();
-
-				gpuFlags = DrawCallbacks.GPU | renderer.gpuFlags();
-				if (config.removeVertexSnapping())
-					gpuFlags |= DrawCallbacks.NO_VERTEX_SNAPPING;
-				if (configShadingMode.unlitFaceColors)
-					gpuFlags |= DrawCallbacks.UNLIT_FACE_COLORS;
-				client.setGpuFlags(gpuFlags);
-
-				// Initialize the renderer after setting initial GPU flags,
-				// to let the renderer override GPU flags even during startup
-				renderer.initialize();
-				eventBus.register(renderer);
-
-				initializeShaders();
-				initializeShaderHotswapping();
-				initializeUiTexture();
-				initializeShadowMapFbo();
-
-				checkGLErrors();
-
-				client.setDrawCallbacks(renderer);
-				client.setExpandedMapLoading(configExpandedMapLoadingChunks);
-				// force rebuild of main buffer provider to enable alpha channel
-				client.resizeCanvas();
-
-				areaManager.startUp();
-				groundMaterialManager.startUp();
-				tileOverrideManager.startUp();
-				modelOverrideManager.startUp();
-				lightManager.startUp();
-				skyManager.startUp();
-				environmentManager.startUp();
-				fishingSpotReplacer.startUp();
-				gammaCalibrationOverlay.initialize();
-				npcDisplacementCache.initialize();
-
-				hasLoggedIn = client.getGameState().getState() > GameState.LOGGING_IN.getState();
-
-				// Force the client to reload the scene since we're changing GPU flags, and to restore any removed tiles
-				if (client.getGameState() == GameState.LOGGED_IN)
-					client.setGameState(GameState.LOADING);
-
-				checkGLErrors();
-
-				clientThread.invokeLater(this::displayUpdateMessage);
-
-				log.info("117 HD started successfully!");
+				startupOverlay.setProgress(5);
+				pending.stage = 1;
 			} catch (Throwable err) {
 				log.error("Error while starting 117 HD", err);
 				stopPlugin();
@@ -799,15 +776,121 @@ public class HdPlugin extends Plugin {
 		});
 	}
 
+	// Run one startup phase per vanilla frame; dependent managers wait for texture uploads.
+	private void advanceStartup() {
+		try {
+			switch (startup.stage) {
+				case 0:
+					return; // Waiting for textures/canvas and GL context creation.
+				case 1:
+					textureManager.startUp();
+					materialManager.startUp();
+					startupOverlay.setProgress(10);
+					startup.stage++;
+					return;
+				case 2:
+					float textureProgress = materialManager.uploadStartupTextures();
+					startupOverlay.setProgress(10 + (int) (30 * textureProgress));
+					if (textureProgress >= 1)
+						startup.stage++;
+					return;
+				case 3:
+					waterTypeManager.startUp();
+					gamevalManager.startUp();
+					gpuFlags = DrawCallbacks.GPU | renderer.gpuFlags();
+					if (config.removeVertexSnapping())
+						gpuFlags |= DrawCallbacks.NO_VERTEX_SNAPPING;
+					if (configShadingMode.unlitFaceColors)
+						gpuFlags |= DrawCallbacks.UNLIT_FACE_COLORS;
+					startup.rendererInitialized = true;
+					renderer.initialize();
+					startupOverlay.setProgress(45);
+					startup.stage++;
+					return;
+				case 4:
+					startup.compilation = beginShaderInitialization();
+					startup.stage++;
+					return;
+				case 5:
+					startupOverlay.setProgress(45 + (int) (45 * startup.compilation.getProgress()));
+					if (!completeShaderInitialization(startup.compilation, false))
+						return;
+					startup.compilation.close();
+					startup.compilation = null;
+					startupOverlay.setProgress(90);
+					startup.stage++;
+					return;
+				case 6:
+					finishStartup();
+					return;
+				default:
+					throw new IllegalStateException("Unknown startup stage " + startup.stage);
+			}
+		} catch (Throwable err) {
+			log.error("Error while starting 117 HD", err);
+			stopPlugin();
+		}
+	}
+
+	private void finishStartup() throws IOException {
+		initializeShaderHotswapping();
+		initializeUiTexture();
+		initializeShadowMapFbo();
+
+		checkGLErrors();
+
+		areaManager.startUp();
+		groundMaterialManager.startUp();
+		tileOverrideManager.startUp();
+		modelOverrideManager.startUp();
+		lightManager.startUp();
+		skyManager.startUp();
+		environmentManager.startUp();
+		fishingSpotReplacer.startUp();
+		gammaCalibrationOverlay.initialize();
+		npcDisplacementCache.initialize();
+
+		hasLoggedIn = client.getGameState().getState() > GameState.LOGGING_IN.getState();
+
+		checkGLErrors();
+
+		// Commit the renderer only after resources and managers are ready.
+		canvas.setIgnoreRepaint(true);
+		setupSyncMode();
+		client.setGpuFlags(gpuFlags);
+		client.setDrawCallbacks(renderer);
+		client.setExpandedMapLoading(configExpandedMapLoadingChunks);
+		client.resizeCanvas();
+		eventBus.register(renderer);
+		// Force the client to reload the scene since we're changing GPU flags, and to restore any removed tiles
+		if (client.getGameState() == GameState.LOGGED_IN)
+			client.setGameState(GameState.LOADING);
+
+		startup = null;
+		// Developer overlays resolve materials and gamevals, so activate only after their managers.
+		developerTools.activate();
+		startupOverlay.setProgress(100);
+		startupOverlay.hide();
+		processPendingConfigChanges();
+		clientThread.invokeLater(this::displayUpdateMessage);
+
+		log.info("117 HD started successfully!");
+	}
+
 	@Override
 	protected void shutDown() {
 		clientThread.invoke(() -> {
+			var interruptedStartup = startup;
+			startup = null;
+			startupOverlay.hide();
+			if (interruptedStartup != null && interruptedStartup.compilation != null)
+				interruptedStartup.compilation.close();
 			if (!isActive)
 				return;
 			isActive = false;
 			FileWatcher.destroy();
 
-			if (renderer != null)
+			if (renderer != null && interruptedStartup == null)
 				renderer.waitUntilIdle();
 
 			var scene = client.getScene();
@@ -830,7 +913,7 @@ public class HdPlugin extends Plugin {
 				destroyShadowMapFbo();
 				destroyTiledLightingFbo();
 
-				if (renderer != null) {
+				if (renderer != null && (interruptedStartup == null || interruptedStartup.rendererInitialized)) {
 					eventBus.unregister(renderer);
 					renderer.destroy();
 				}
@@ -865,6 +948,8 @@ public class HdPlugin extends Plugin {
 				debugCallback.free();
 			debugCallback = null;
 
+			if (canvas != null)
+				canvas.setIgnoreRepaint(false);
 			// force main buffer provider rebuild to turn off alpha channel
 			client.resizeCanvas();
 
@@ -1081,72 +1166,145 @@ public class HdPlugin extends Plugin {
 	}
 
 	private void initializeShaders() throws ShaderException, IOException {
+		try (var compilation = beginShaderInitialization()) {
+			completeShaderInitialization(compilation, true);
+		}
+	}
+
+	private ShaderCompilationBatch beginShaderInitialization() throws ShaderException, IOException {
+		shaderStartupStart = System.nanoTime();
+		shaderStartupReady = 0;
 		var includes = getShaderIncludes();
-
-		// Bind a valid VAO, otherwise validation may fail on older Intel-based Macs
 		glBindVertexArray(vaoTri);
+		var compilation = new ShaderCompilationBatch(includes, GL_CAPS, config.parallelShaderCompile());
+		try {
+			shaderStartupMode = includes.isParallelCompilation() ?
+				(
+					renderer instanceof ZoneRenderer ?
+						(config.uberSceneShader() ? "parallel/uber" : "parallel/variants") : "parallel/legacy"
+				) : "synchronous";
+			renderer.initializeShaders(includes);
+			uiProgram.compile(includes);
+			eventBus.post(new ShaderRecompile(includes));
 
-		renderer.initializeShaders(includes);
-		uiProgram.compile(includes);
-
-		if (configDynamicLights != DynamicLights.NONE && configTiledLighting) {
-			if (!AMD_GPU && configTiledLightingImageLoadStore &&
-				GL_CAPS.GL_ARB_shader_image_load_store &&
-				tiledLightingImageStoreProgram.isViable()
-			) {
-				try {
-					tiledLightingImageStoreProgram.compile(includes
-						.define("TILED_IMAGE_STORE", true)
-						.define("TILED_LIGHTING_LAYER", false));
-				} catch (ShaderException ex) {
-					log.warn("Disabling TILED_IMAGE_STORE due to:", ex);
+			if (configDynamicLights != DynamicLights.NONE && configTiledLighting) {
+				boolean useImageStore = !AMD_GPU && configTiledLightingImageLoadStore &&
+										GL_CAPS.GL_ARB_shader_image_load_store && tiledLightingImageStoreProgram.isViable();
+				if (useImageStore) {
+					try {
+						tiledLightingImageStoreProgram.compile(includes
+							.define("TILED_IMAGE_STORE", true).define("TILED_LIGHTING_LAYER", false));
+					} catch (ShaderException ex) {
+						log.warn("Disabling TILED_IMAGE_STORE due to:", ex);
+						useImageStore = false;
+					}
 				}
+				if (!useImageStore)
+					compileTiledLightingLayers(includes);
 			}
+			return compilation;
+		} catch (ShaderException | IOException | RuntimeException | Error ex) {
+			compilation.close();
+			throw ex;
+		}
+	}
 
-			// Compile layered version if the image store version isn't supported or failed to compile
+	private void compileTiledLightingLayers(ShaderIncludes includes) throws ShaderException, IOException {
+		try {
+			for (int layer = 0; layer < DynamicLights.MAX_LAYERS_PER_TILE; layer++) {
+				var shader = new TiledLightingShaderProgram();
+				tiledLightingShaderPrograms.add(shader);
+				shader.compile(includes.define("TILED_IMAGE_STORE", false).define("TILED_LIGHTING_LAYER", layer));
+			}
+		} catch (ShaderException ex) {
+			disableTiledLighting(ex);
+		}
+	}
+
+	private void disableTiledLighting(ShaderException ex) {
+		for (var shader : tiledLightingShaderPrograms)
+			shader.destroy();
+		tiledLightingShaderPrograms.clear();
+		log.warn("Disabling TILED_LIGHTING_LAYERED due to:", ex);
+		// If both tiled lighting implementations fail, fall back to the old lighting, and warn about it
+		if (!Props.DEVELOPMENT) {
+			config.tiledLighting(DefaultBoolean.OFF);
+			PopupUtils.displayPopupMessage(
+				client, "117 HD Error",
+				"Tiled lighting has been automatically disabled, since it failed to compile on your GPU.<br>" +
+				"<br>GPU name: " + glGetString(GL_RENDERER) + "<br><br>" +
+				"If you want to help us make it work on your system, please join our " +
+				"<a href=\"" + HdPlugin.DISCORD_URL + "\">Discord</a> server, and<br>" +
+				"click the \"Open logs folder\" button below, find the file named \"client\" or \"client.log\",<br>" +
+				"then drag and drop that file into one of our support channels.",
+				new String[] { "Open logs folder", "Ok" },
+				i -> {
+					if (i == 0) {
+						LinkBrowser.open(RuneLite.LOGS_DIR.toString());
+						return false;
+					}
+					return true;
+				}
+			);
+		}
+		configTiledLighting = false;
+	}
+
+	private boolean completeShaderInitialization(ShaderCompilationBatch compilation, boolean wait) throws ShaderException, IOException {
+		glBindVertexArray(vaoTri);
+		// Preserve image-store -> layered -> untiled fallback without querying unfinished programs.
+		if (configDynamicLights != DynamicLights.NONE && configTiledLighting) {
+			if (!wait && !tiledLightingImageStoreProgram.isCompilationReady())
+				return false;
+			try {
+				tiledLightingImageStoreProgram.finishCompilation();
+			} catch (ShaderException ex) {
+				log.warn("Disabling TILED_IMAGE_STORE due to:", ex);
+			}
 			if (!tiledLightingImageStoreProgram.isValid()) {
+				if (tiledLightingShaderPrograms.isEmpty())
+					compileTiledLightingLayers(compilation.getIncludes());
+				for (var shader : tiledLightingShaderPrograms)
+					if (!wait && !shader.isCompilationReady())
+						return false;
 				try {
-					for (int layer = 0; layer < DynamicLights.MAX_LAYERS_PER_TILE; layer++) {
-						var shader = new TiledLightingShaderProgram();
-						shader.compile(includes
-							.define("TILED_IMAGE_STORE", false)
-							.define("TILED_LIGHTING_LAYER", layer));
-						tiledLightingShaderPrograms.add(shader);
-					}
+					for (var shader : tiledLightingShaderPrograms)
+						shader.finishCompilation();
 				} catch (ShaderException ex) {
-					log.warn("Disabling TILED_LIGHTING_LAYERED due to:", ex);
-					// If both tiled lighting implementations fail, fall back to the old lighting, and warn about it
-					if (!Props.DEVELOPMENT) {
-						config.tiledLighting(DefaultBoolean.OFF);
-						PopupUtils.displayPopupMessage(
-							client, "117 HD Error",
-							"Tiled lighting has been automatically disabled, since it failed to compile on your GPU.<br>" +
-							"<br>GPU name: " + glGetString(GL_RENDERER) + "<br><br>" +
-							"If you want to help us make it work on your system, please join our " +
-							"<a href=\"" + HdPlugin.DISCORD_URL + "\">Discord</a> server, and<br>" +
-							"click the \"Open logs folder\" button below, find the file named \"client\" or \"client.log\",<br>" +
-							"then drag and drop that file into one of our support channels.",
-							new String[] { "Open logs folder", "Ok" },
-							i -> {
-								if (i == 0) {
-									LinkBrowser.open(RuneLite.LOGS_DIR.toString());
-									return false;
-								}
-								return true;
-							}
-						);
-					}
-					configTiledLighting = false;
+					disableTiledLighting(ex);
 				}
 			}
 		}
-
+		if (!wait && compilation.getProgress() < 1)
+			return false;
+		compilation.finish();
 		checkGLErrors();
+		shaderStartupReady = System.nanoTime();
+		log.info(
+			"Shader startup ({}): initialization ready after {} ms", shaderStartupMode,
+			(shaderStartupReady - shaderStartupStart) / 1_000_000
+		);
+		return true;
+	}
 
-		eventBus.post(new ShaderRecompile(includes));
+	// Called after a successful swap containing scene geometry, before submitting background variants.
+	public void logShaderStartup() {
+		if (shaderStartupReady == 0)
+			return;
+
+		long now = System.nanoTime();
+		log.info(
+			"Shader startup ({}): time to first scene frame {} ms (shader initialization elapsed {} ms, remaining startup/first frame {} ms)",
+			shaderStartupMode,
+			(now - shaderStartupStart) / 1_000_000,
+			(shaderStartupReady - shaderStartupStart) / 1_000_000,
+			(now - shaderStartupReady) / 1_000_000
+		);
+		shaderStartupReady = 0;
 	}
 
 	private void destroyShaders() {
+		shaderStartupReady = 0;
 		renderer.destroyShaders();
 		uiProgram.destroy();
 
@@ -1158,7 +1316,7 @@ public class HdPlugin extends Plugin {
 
 	public void recompilePrograms() {
 		// Only recompile if the programs have been compiled successfully before
-		if (!uiProgram.isValid())
+		if (isStartingUp() || !uiProgram.isValid())
 			return;
 
 		clientThread.invoke(() -> {
@@ -1953,7 +2111,7 @@ public class HdPlugin extends Plugin {
 
 	public void processPendingConfigChanges() {
 		clientThread.invoke(() -> {
-			if (enableFreezeFrame || pendingConfigChanges.isEmpty())
+			if (isStartingUp() || enableFreezeFrame || pendingConfigChanges.isEmpty())
 				return;
 
 			try {
@@ -2050,6 +2208,8 @@ public class HdPlugin extends Plugin {
 							case KEY_DECOUPLE_WATER_FROM_SKY_COLOR:
 							case KEY_CENTROID_QUALIFIER:
 							case KEY_VALIDATE_SHADERS:
+							case KEY_PARALLEL_SHADER_COMPILE:
+							case KEY_UBER_SCENE_SHADER:
 								recompilePrograms = true;
 								break;
 							case KEY_GLARE_INTENSITY:
@@ -2220,6 +2380,12 @@ public class HdPlugin extends Plugin {
 	public void onBeforeRender(BeforeRender beforeRender) {
 		if (handleShutdownRequest())
 			return;
+		if (isStartingUp()) {
+			advanceStartup();
+			return;
+		}
+		if (!isActive)
+			return;
 
 		SKIP_GL_ERROR_CHECKS = !log.isDebugEnabled() || developerTools.isFrameTimingsOverlayEnabled();
 
@@ -2270,7 +2436,7 @@ public class HdPlugin extends Plugin {
 
 	@Subscribe
 	public void onGameTick(GameTick gameTick) {
-		if (!isActive)
+		if (!isActive || isStartingUp())
 			return;
 
 		fishingSpotReplacer.update();

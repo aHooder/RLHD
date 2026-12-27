@@ -40,9 +40,8 @@
 #include <uniforms/displacement.glsl>
 
 #include MATERIAL_CONSTANTS
-#include ALLOW_DISCARD
-#include WATER_PASS
-#include DYNAMIC_MODEL
+
+#include <utils/scene_variant.glsl>
 
 uniform sampler2DArray textureArray;
 uniform sampler2D shadowMap;
@@ -105,9 +104,10 @@ vec2 worldUvs(float scale) {
 #endif
 
 #include <utils/water.glsl>
+#include <utils/underwater.glsl>
 
 void main() {
-    bool isTerrain = DYNAMIC_MODEL == 0 && (fTerrainData[0] & 1) != 0;
+    bool isTerrain = !sceneDynamicModel && (fTerrainData[0] & 1) != 0;
     bool isSquashed = isWorldViewSquashed(fWorldViewId);
     #if LEGACY_BOAT_SILHOUETTES
         isSquashed = false;
@@ -123,9 +123,9 @@ void main() {
         #else
             bool ditherFading = false;
         #endif
-        #if ALLOW_DISCARD && DITHER_FADE
+        #if (ALLOW_DISCARD || UBER_SCENE) && DITHER_FADE
             // Culling is disabled for this program so that dither fading geometry shows its backfaces
-            if (viewZ > uboGlobal.nearPlaneDitherStart + uboGlobal.nearPlaneDitherWidth && !gl_FrontFacing)
+            if (sceneAllowDiscard && viewZ > uboGlobal.nearPlaneDitherStart + uboGlobal.nearPlaneDitherWidth && !gl_FrontFacing)
                 discard;
         #endif
     #endif
@@ -138,11 +138,11 @@ void main() {
             float noise = interleavedGradientNoise(gl_FragCoord.xy);
 
             if (noise < threshold) {
-                #if ALLOW_DISCARD
-                    discard;
-                #else
-                    alphaFrac = 0.0;
+                #if ALLOW_DISCARD || UBER_SCENE
+                    if (sceneAllowDiscard)
+                        discard;
                 #endif
+                alphaFrac = 0.0;
             }
         }
     #endif
@@ -189,8 +189,8 @@ void main() {
     bool isUnderwater = waterDepth != 0;
     #if LEGACY_RENDERER
         bool isWater = waterTypeIndex > 0 && !isUnderwater;
-    #else
-        const bool isWater = WATER_PASS != 0;
+    #elif WATER_PASS || UBER_SCENE
+        bool isWater = sceneWaterPass;
     #endif
 
     vec4 outputColor = vec4(1);
@@ -198,7 +198,7 @@ void main() {
     #if WATER_PASS
         outputColor = sampleWater(waterTypeIndex, viewDir);
     #else
-    #if LEGACY_RENDERER
+    #if LEGACY_RENDERER || UBER_SCENE
     if (isWater) {
         outputColor = sampleWater(waterTypeIndex, viewDir);
     } else
@@ -620,9 +620,10 @@ void main() {
         float fogAmount = calculateFogAmount(IN.position);
         float combinedFog = 1 - (1 - fogAmount) * (1 - groundFog);
 
-        if (isWater) {
-            outputColor.a = combinedFog + outputColor.a * (1 - combinedFog);
-        }
+        #if WATER_PASS || UBER_SCENE || LEGACY_RENDERER
+            if (isWater)
+                outputColor.a = combinedFog + outputColor.a * (1 - combinedFog);
+        #endif
 
         #if DAYLIGHT_CYCLE
         if (uboSky.enabled) {

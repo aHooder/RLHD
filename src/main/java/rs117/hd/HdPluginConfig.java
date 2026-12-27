@@ -1685,6 +1685,30 @@ public interface HdPluginConfig extends Config
 		return DefaultBoolean.DEFAULT;
 	}
 
+	String KEY_PARALLEL_SHADER_COMPILE = "parallelShaderCompile";
+	@ConfigItem(
+		keyName = KEY_PARALLEL_SHADER_COMPILE,
+		name = "Parallel shader compilation",
+		description = "Compile shaders concurrently if supported by the driver.",
+		section = technicalSettings
+	)
+	default boolean parallelShaderCompile() {
+		return true;
+	}
+
+	String KEY_UBER_SCENE_SHADER = "uberSceneShader";
+	@ConfigItem(
+		keyName = KEY_UBER_SCENE_SHADER,
+		name = "Uber scene shader startup",
+		description = "Start rendering with a general scene shader while specialized variants compile. " +
+			"May shorten startup on slow drivers, but can cause stutters during compilation and switching. " +
+			"Requires parallel shader compilation support.",
+		section = technicalSettings
+	)
+	default boolean uberSceneShader() {
+		return false;
+	}
+
 
 	/*====== Internal settings ======*/
 

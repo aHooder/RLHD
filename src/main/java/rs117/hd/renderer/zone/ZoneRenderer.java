@@ -169,6 +169,8 @@ public class ZoneRenderer implements Renderer {
 	@Inject
 	private SceneShaderProgram sceneProgram;
 
+	private final SceneShaderProgram.Uber sceneUberProgram = new SceneShaderProgram.Uber();
+
 	@Inject
 	public SceneShaderProgram.Discard sceneDiscardProgram;
 
@@ -316,11 +318,15 @@ public class ZoneRenderer implements Renderer {
 	@Override
 	public void initializeShaders(ShaderIncludes includes) throws ShaderException, IOException {
 		displacementPass.initializeShaders(includes);
-		sceneProgram.compile(includes);
-		sceneDiscardProgram.compile(includes);
-		sceneDynamicProgram.compile(includes);
-		waterProgram.compile(includes);
-		waterDiscardProgram.compile(includes);
+		boolean useUber = includes.isParallelCompilation() && config.uberSceneShader();
+		if (useUber)
+			sceneUberProgram.compile(includes);
+		var fallback = useUber ? sceneUberProgram : null;
+		sceneProgram.compileWithFallback(includes, fallback);
+		sceneDiscardProgram.compileWithFallback(includes, fallback);
+		sceneDynamicProgram.compileWithFallback(includes, fallback);
+		waterProgram.compileWithFallback(includes, fallback);
+		waterDiscardProgram.compileWithFallback(includes, fallback);
 		fastShadowProgram.compile(includes);
 		detailedShadowProgram.compile(includes);
 		terrainShadowProgram.compile(includes);
@@ -335,6 +341,7 @@ public class ZoneRenderer implements Renderer {
 		sceneDynamicProgram.destroy();
 		waterProgram.destroy();
 		waterDiscardProgram.destroy();
+		sceneUberProgram.destroy();
 		fastShadowProgram.destroy();
 		detailedShadowProgram.destroy();
 		terrainShadowProgram.destroy();
@@ -1511,6 +1518,8 @@ public class ZoneRenderer implements Renderer {
 				frameTimer.begin(Timer.SWAP_BUFFERS);
 				plugin.awtContext.swapBuffers();
 				frameTimer.end(Timer.SWAP_BUFFERS);
+				if (shouldRenderScene)
+					plugin.logShaderStartup();
 				drawManager.processDrawComplete(plugin::screenshot);
 			} catch (RuntimeException ex) {
 				// this is always fatal
@@ -1523,6 +1532,26 @@ public class ZoneRenderer implements Renderer {
 			}
 
 			glBindFramebuffer(GL_FRAMEBUFFER, plugin.awtContext.getFramebuffer(false));
+
+			// Validation needs a valid VAO, just as it does during initial shader compilation.
+			if (HdPlugin.VALIDATE_SHADERS) {
+				glBindVertexArray(plugin.vaoTri);
+				renderState.vao.reset();
+			}
+			// Submit/poll variants only after presenting the frame. Finishing a program binds it.
+			if (sceneProgram.pollCompilation() |
+				sceneDiscardProgram.pollCompilation() |
+				sceneDynamicProgram.pollCompilation() |
+				waterProgram.pollCompilation() |
+				waterDiscardProgram.pollCompilation()
+			)
+				renderState.program.reset();
+			plugin.updateShaderOptimizationProgress(
+				(sceneProgram.isCompilationPending() ? 1 : 0) +
+				(sceneDiscardProgram.isCompilationPending() ? 1 : 0) +
+				(sceneDynamicProgram.isCompilationPending() ? 1 : 0) +
+				(waterProgram.isCompilationPending() ? 1 : 0) +
+				(waterDiscardProgram.isCompilationPending() ? 1 : 0), 5);
 
 			frameTimer.endFrameAndReset();
 			checkGLErrors();

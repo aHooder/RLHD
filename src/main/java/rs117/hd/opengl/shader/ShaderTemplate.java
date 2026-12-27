@@ -58,49 +58,62 @@ public class ShaderTemplate
 		return this;
 	}
 
-	public int compile(ShaderIncludes includes) throws ShaderException, IOException {
-		int program = glCreateProgram();
-		int[] shaders = new int[shaderTypePaths.size()];
-		int i = 0;
-		boolean ok = false;
-
-		try
-		{
+	// Submission deliberately does not query compile/link status: those queries can block the driver.
+	Compilation submit(ShaderIncludes includes) throws ShaderException, IOException {
+		var compilation = new Compilation(shaderTypePaths.values().toArray(String[]::new));
+		try {
+			int i = 0;
 			for (var entry : shaderTypePaths.entrySet()) {
 				int shader = glCreateShader(entry.getKey());
 				if (shader == 0)
 					throw new ShaderException("Unable to create shader of type " + entry.getKey());
-
-				String source = includes
-					.addInclude("SHADER_TYPE", SHADER_TYPE_DEFINE + entry.getKey())
-					.loadFile(entry.getValue());
+				compilation.shaders[i] = shader;
+				var stageIncludes = includes.copy().addInclude("SHADER_TYPE", SHADER_TYPE_DEFINE + entry.getKey());
+				compilation.includes[i] = stageIncludes;
+				String source = stageIncludes.loadFile(entry.getValue());
+				compilation.sources[i++] = source;
 				glShaderSource(shader, source);
 				glCompileShader(shader);
-
-				if (glGetShaderi(shader, GL_COMPILE_STATUS) != GL_TRUE) {
-					String error = glGetShaderInfoLog(shader);
-					glDeleteShader(shader);
-					throw ShaderException.compileError(includes, source, error, entry.getValue());
-				}
-
-				glAttachShader(program, shader);
-				shaders[i++] = shader;
+				glAttachShader(compilation.program, shader);
 			}
+			glLinkProgram(compilation.program);
+			return compilation;
+		} catch (ShaderException | IOException | RuntimeException | Error ex) {
+			compilation.close();
+			throw ex;
+		}
+	}
 
-			glLinkProgram(program);
+	static class Compilation implements AutoCloseable {
+		private int program = glCreateProgram();
+		private final String[] paths;
+		private final int[] shaders;
+		private final String[] sources;
+		private final ShaderIncludes[] includes;
+		final long started = System.nanoTime();
 
-			String[] paths = shaderTypePaths.values().toArray(String[]::new);
+		Compilation(String[] paths) throws ShaderException {
+			this.paths = paths;
+			shaders = new int[paths.length];
+			sources = new String[paths.length];
+			includes = new ShaderIncludes[paths.length];
+			if (program == 0)
+				throw new ShaderException("Unable to create shader program");
+		}
+
+		boolean isComplete() {
+			// ARB and KHR use the same token and query semantics.
+			return glGetProgrami(program, KHRParallelShaderCompile.GL_COMPLETION_STATUS_KHR) == GL_TRUE;
+		}
+
+		int finish() throws ShaderException, IOException {
+			for (int i = 0; i < shaders.length; i++) {
+				if (glGetShaderi(shaders[i], GL_COMPILE_STATUS) != GL_TRUE)
+					throw ShaderException.compileError(includes[i], sources[i], glGetShaderInfoLog(shaders[i]), paths[i]);
+			}
 			String combinedName = String.join(" + ", paths);
-			if (glGetProgrami(program, GL_LINK_STATUS) == GL_FALSE) {
-				throw ShaderException.compileError(
-					includes,
-					"// Linking " + combinedName,
-					glGetProgramInfoLog(program),
-					paths
-				);
-			}
-
-			ok = true;
+			if (glGetProgrami(program, GL_LINK_STATUS) == GL_FALSE)
+				throw ShaderException.compileError(includes[0], "// Linking " + combinedName, glGetProgramInfoLog(program), paths);
 
 			if (SHADER_DUMP_PATH != null) {
 				int[] numFormats = { 0 };
@@ -118,17 +131,22 @@ public class ShaderTemplate
 					SHADER_DUMP_PATH.resolve("binaries", combinedName + ".bin").mkdirs().writeByteBuffer(binary);
 				}
 			}
-		} finally {
-			while (i > 0) {
-				int shader = shaders[--i];
+			for (int shader : shaders)
 				glDetachShader(program, shader);
-				glDeleteShader(shader);
-			}
-
-			if (!ok)
-				glDeleteProgram(program);
+			int result = program;
+			program = 0; // Ownership passes to ShaderProgram.
+			return result;
 		}
 
-		return program;
+		@Override
+		public void close() {
+			// Deleting the program also detaches its shaders. Shader deletion may be deferred by GL.
+			if (program != 0)
+				glDeleteProgram(program);
+			program = 0;
+			for (int shader : shaders)
+				if (shader != 0)
+					glDeleteShader(shader);
+		}
 	}
 }

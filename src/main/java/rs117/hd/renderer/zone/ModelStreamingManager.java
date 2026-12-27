@@ -130,13 +130,17 @@ public class ModelStreamingManager {
 		int renderThreads = useMultithreading() && !plugin.isPowerSaving ? RL_RENDER_THREADS : 0;
 		if (renderThreads != numRenderThreads) {
 			int gpuFlags = plugin.gpuFlags & ~DrawCallbacks.RENDER_THREADS(RENDER_THREADS_MASK);
-			client.setGpuFlags(gpuFlags | DrawCallbacks.RENDER_THREADS(renderThreads));
+			plugin.gpuFlags = gpuFlags | DrawCallbacks.RENDER_THREADS(renderThreads);
+			if (!plugin.isStartingUp())
+				client.setGpuFlags(plugin.gpuFlags);
 			numRenderThreads = renderThreads;
 		}
 	}
 
 	@Subscribe
 	public void onBeforeRender(BeforeRender event) {
+		if (plugin.isStartingUp())
+			return;
 		for (int i = 0; i < streamingContexts.length; i++)
 			streamingContexts[i].renderableCount = 0;
 

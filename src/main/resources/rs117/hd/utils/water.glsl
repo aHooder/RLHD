@@ -31,8 +31,6 @@
 #include <utils/lights.glsl>
 #include <utils/misc.glsl>
 
-#if WATER_PASS || LEGACY_RENDERER
-
 #if DAYLIGHT_CYCLE
     #include <utils/sky_sampling.glsl>
 #endif
@@ -318,41 +316,4 @@ vec4 sampleWater(int waterTypeIndex, vec3 viewDir) {
         water.a = mix(waterWithoutGlare.a, water.a, uboGlobal.glareIntensity);
     #endif
     return water;
-}
-
-#endif // WATER_PASS || LEGACY_RENDERER
-
-void sampleUnderwater(inout vec3 outputColor, WaterType waterType, float depth, float lightDotNormals) {
-    // underwater terrain
-    float lowestColorLevel = 500;
-    float midColorLevel = 150;
-    float surfaceLevel = IN.position.y - depth; // e.g. -1600
-
-    if (depth < midColorLevel) {
-        outputColor *= mix(vec3(1), waterType.depthColor, translateRange(0, midColorLevel, depth));
-    } else if (depth < lowestColorLevel) {
-        outputColor *= mix(waterType.depthColor, vec3(0), translateRange(midColorLevel, lowestColorLevel, depth));
-    } else {
-        outputColor = vec3(0);
-    }
-
-    if (uboGlobal.underwaterCaustics) {
-        const float scale = 1.75;
-        const float maxCausticsDepth = 128 * 4;
-
-        vec2 causticsUv = worldUvs(scale);
-
-        float depthMultiplier = (IN.position.y - surfaceLevel - maxCausticsDepth) / -maxCausticsDepth;
-        depthMultiplier *= depthMultiplier;
-
-        causticsUv *= .75;
-
-        const ivec2 direction = ivec2(1, -2);
-        vec2 flow1 = causticsUv + animationFrame(17) * direction;
-        vec2 flow2 = causticsUv * 1.5 + animationFrame(23) * -direction;
-        vec3 caustics = sampleCaustics(flow1, flow2, .005);
-
-        vec3 causticsColor = uboGlobal.underwaterCausticsColor * uboGlobal.underwaterCausticsStrength;
-        outputColor.rgb *= 1 + caustics * causticsColor * depthMultiplier * lightDotNormals * uboGlobal.lightStrength;
-    }
 }

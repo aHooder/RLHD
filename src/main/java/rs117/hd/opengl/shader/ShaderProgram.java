@@ -29,6 +29,11 @@ public class ShaderProgram implements Destructible {
 	protected final ShaderTemplate shaderTemplate;
 
 	private int program;
+	private boolean borrowedProgram;
+	private ShaderTemplate.Compilation compilation;
+	private ShaderIncludes compilationIncludes;
+	private ShaderProgram fallback;
+
 	@Getter
 	private boolean viable = true;
 
@@ -37,37 +42,77 @@ public class ShaderProgram implements Destructible {
 		templateConsumer.accept(shaderTemplate);
 	}
 
+	public void compileWithFallback(ShaderIncludes includes, ShaderProgram fallback) throws ShaderException, IOException {
+		if (fallback == null || !includes.isParallelCompilation()) {
+			compile(includes);
+			return;
+		}
+
+		destroy();
+		compilationIncludes = prepareIncludes(includes.copy());
+		this.fallback = fallback;
+		includes.compilationBatch.add(this);
+	}
+
+	protected ShaderIncludes prepareIncludes(ShaderIncludes includes) {
+		return includes;
+	}
+
 	public void compile(ShaderIncludes includes) throws ShaderException, IOException {
-		long compileTime = System.nanoTime();
-		int newProgram;
+		destroy();
+		compilationIncludes = prepareIncludes(includes.copy());
 		try {
-			newProgram = shaderTemplate.compile(includes);
+			compilation = shaderTemplate.submit(compilationIncludes);
+			if (includes.isParallelCompilation()) {
+				includes.compilationBatch.add(this);
+			} else {
+				finishCompilation();
+			}
 		} catch (ShaderException ex) {
 			viable = false;
 			throw ex;
 		}
-		compileTime = System.nanoTime() - compileTime;
+	}
 
-		if (isValid())
-			destroy();
+	public boolean isCompilationReady() {
+		return fallback != null || compilation == null || compilation.isComplete();
+	}
 
-		program = newProgram;
+	void finishOrUseFallback() throws ShaderException, IOException {
+		if (compilationIncludes == null)
+			return;
+		if (fallback == null) {
+			finishCompilation();
+		} else {
+			fallback.finishCompilation();
+			program = fallback.program;
+			borrowedProgram = true;
+			initializeUniforms(compilationIncludes);
+		}
+	}
+
+	public void finishCompilation() throws ShaderException, IOException {
+		if (compilation == null)
+			return;
+		var pending = compilation;
+		var includes = compilationIncludes;
+		compilation = null;
+		compilationIncludes = null;
+		try (var ignored = pending) {
+			int newProgram = pending.finish();
+			if (program != 0 && !borrowedProgram)
+				glDeleteProgram(program);
+			program = newProgram;
+			borrowedProgram = false;
+			fallback = null;
+		} catch (ShaderException ex) {
+			viable = false;
+			throw ex;
+		}
+		long compileTime = System.nanoTime() - pending.started;
+		initializeUniforms(includes);
+
 		assert isValid();
-
-		for (var prop : uniformProperties) {
-			prop.uniformIndex = glGetUniformLocation(program, prop.uniformName);
-			if (prop.uniformIndex == -1 && !prop.ignoreMissing)
-				log.warn("{} has missing or unused {}: {}", getClass().getSimpleName(), prop.getClass().getSimpleName(), prop.uniformName);
-		}
-
-		for (var ubo : includes.uniformBuffers) {
-			int bindingIndex = glGetUniformBlockIndex(program, ubo.getUniformBlockName());
-			if (bindingIndex != -1)
-				uniformBlockMappings.add(new UniformBufferBlockPair(ubo, bindingIndex));
-		}
-
-		use();
-		initialize();
 
 		// Shader validation can be horribly slow on macOS with AMD GPUs
 		long validationTime = System.nanoTime();
@@ -86,6 +131,29 @@ public class ShaderProgram implements Destructible {
 				info += String.format(", validated in %.3f ms", validationTime / 1e6);
 			log.debug(info);
 		}
+	}
+
+	protected boolean isUsingFallback() {
+		return borrowedProgram;
+	}
+
+	private void initializeUniforms(ShaderIncludes includes) {
+		uniformBlockMappings.clear();
+
+		for (var prop : uniformProperties) {
+			prop.uniformIndex = glGetUniformLocation(program, prop.uniformName);
+			if (prop.uniformIndex == -1 && !prop.ignoreMissing)
+				log.warn("{} has missing or unused {}: {}", getClass().getSimpleName(), prop.getClass().getSimpleName(), prop.uniformName);
+		}
+
+		for (var ubo : includes.uniformBuffers) {
+			int bindingIndex = glGetUniformBlockIndex(program, ubo.getUniformBlockName());
+			if (bindingIndex != -1)
+				uniformBlockMappings.add(new UniformBufferBlockPair(ubo, bindingIndex));
+		}
+
+		bind();
+		initialize();
 	}
 
 	protected void initialize() {}
@@ -107,7 +175,42 @@ public class ShaderProgram implements Destructible {
 		return null;
 	}
 
+	public boolean isCompilationPending() {
+		return compilationIncludes != null;
+	}
+
+	/**
+	 * Called after presenting a frame. Submits deferred work without waiting, or installs a ready program.
+	 * Returns true if GL program state may have changed.
+	 */
+	public boolean pollCompilation() {
+		if (!borrowedProgram || compilationIncludes == null)
+			return false;
+
+		try {
+			if (compilation == null) {
+				// Do not submit variants during startup: driver waits for required programs may also
+				// wait on compilation queued ahead of them. The uber program is already rendering now.
+				compilation = shaderTemplate.submit(compilationIncludes);
+				log.debug("Submitted background compilation for {}", getClass().getSimpleName());
+				return false;
+			}
+			if (!compilation.isComplete())
+				return false;
+			finishCompilation();
+		} catch (ShaderException | IOException ex) {
+			compilationIncludes = null;
+			viable = false;
+			log.error("Unable to compile {}; retaining the uber scene shader", getClass().getSimpleName(), ex);
+		}
+		return true;
+	}
+
 	public void use() {
+		bind();
+	}
+
+	private void bind() {
 		assert program != 0;
 		glUseProgram(program);
 
@@ -118,17 +221,21 @@ public class ShaderProgram implements Destructible {
 	@Override
 	@SuppressWarnings("deprecation")
 	protected void finalize() {
-		if (program != 0)
+		if (program != 0 || compilation != null)
 			DestructibleHandler.queueLeakedDestruction(this);
 	}
 
 	@Override
 	public void destroy() {
 		viable = true;
-		if (program == 0)
-			return;
-
-		glDeleteProgram(program);
+		if (compilation != null)
+			compilation.close();
+		compilation = null;
+		compilationIncludes = null;
+		fallback = null;
+		if (program != 0 && !borrowedProgram)
+			glDeleteProgram(program);
+		borrowedProgram = false;
 		program = 0;
 
 		for (var prop : uniformProperties)

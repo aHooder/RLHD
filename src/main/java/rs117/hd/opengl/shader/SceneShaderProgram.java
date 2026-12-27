@@ -1,7 +1,5 @@
 package rs117.hd.opengl.shader;
 
-import java.io.IOException;
-
 import static org.lwjgl.opengl.GL33C.*;
 import static rs117.hd.HdPlugin.TEXTURE_UNIT_GAME;
 import static rs117.hd.HdPlugin.TEXTURE_UNIT_NEBULA_MAP;
@@ -23,12 +21,18 @@ public class SceneShaderProgram extends ShaderProgram {
 	protected final UniformTexture uniModelData = addUniformTexBuffer("modelData");
 	protected final UniformTexture uniFaceIndices = addUniformTexBuffer("faceIndices");
 	protected final UniformTexture uniNebulaMap = addUniformTexture("nebulaMap");
+	protected final UniformBool uniAllowDiscard = addUniformBool("sceneAllowDiscard");
+	protected final UniformBool uniWaterPass = addUniformBool("sceneWaterPass");
+	protected final UniformBool uniDynamicModel = addUniformBool("sceneDynamicModel");
 	public final Uniform1f uniRoofFade = addUniform1f("roofFade");
 
 	public SceneShaderProgram() {
 		super(t -> t
 			.add(GL_VERTEX_SHADER, "scene_vert.glsl")
 			.add(GL_FRAGMENT_SHADER, "scene_frag.glsl"));
+		uniAllowDiscard.ignoreMissing = true;
+		uniWaterPass.ignoreMissing = true;
+		uniDynamicModel.ignoreMissing = true;
 		uniTiledLightingTextureArray.ignoreMissing = true;
 		uniRoofFade.ignoreMissing = true;
 		uniDisplacementTexture.ignoreMissing = true;
@@ -37,8 +41,16 @@ public class SceneShaderProgram extends ShaderProgram {
 	}
 
 	@Override
-	public void compile(ShaderIncludes includes) throws ShaderException, IOException {
-		super.compile(includes.copy()
+	protected ShaderIncludes prepareIncludes(ShaderIncludes includes) {
+		// Omit surface-water/sky-reflection source entirely for non-water variants. A GLSL #if
+		// alone still makes our include expander load it and send it to the driver.
+		boolean rendersWater = this instanceof Water || this instanceof Uber || this instanceof Legacy;
+		if (!rendersWater)
+			includes.excludeInclude("utils/water.glsl");
+		if (this instanceof Water)
+			includes.excludeInclude("utils/underwater.glsl");
+		return includes
+			.define("UBER_SCENE", this instanceof Uber)
 			.define(
 				"ALLOW_DISCARD",
 				this instanceof Discard ||
@@ -46,7 +58,17 @@ public class SceneShaderProgram extends ShaderProgram {
 				this instanceof WaterDiscard
 			)
 			.define("DYNAMIC_MODEL", this instanceof Dynamic)
-			.define("WATER_PASS", this instanceof Water));
+			.define("WATER_PASS", this instanceof Water);
+	}
+
+	@Override
+	public void use() {
+		super.use();
+		if (isUsingFallback()) {
+			uniAllowDiscard.set(this instanceof Discard || this instanceof Dynamic || this instanceof WaterDiscard);
+			uniWaterPass.set(this instanceof Water);
+			uniDynamicModel.set(this instanceof Dynamic);
+		}
 	}
 
 	@Override
@@ -61,6 +83,8 @@ public class SceneShaderProgram extends ShaderProgram {
 		uniDisplacementTexture.set(TEXTURE_UNIT_DISPLACEMENT_MAP);
 		uniNebulaMap.set(TEXTURE_UNIT_NEBULA_MAP);
 	}
+
+	public static class Uber extends SceneShaderProgram {}
 
 	public static class Dynamic extends SceneShaderProgram {}
 

@@ -26,7 +26,6 @@
 #version 330
 
 #include SHADER_STORAGE_BUFFERS
-#include DYNAMIC_MODEL
 
 #if SHADER_STORAGE_BUFFERS
     #extension GL_ARB_shader_storage_buffer_object : enable
@@ -43,6 +42,7 @@
 #include <uniforms/model_data.glsl>
 #include <uniforms/displacement.glsl>
 
+#include <utils/scene_variant.glsl>
 #include <utils/constants.glsl>
 #include <utils/uvs.glsl>
 #include <utils/misc.glsl>
@@ -174,15 +174,17 @@ layout (location = 0) in vec3 vPosition;
         fWorldViewId = worldViewIdx;
 
 #if !DYNAMIC_MODEL
-        // Clamp underwater vertices to the water surface along the draw distance border, excluding
-        // waterDepth == 1, which is used when the geometry already sits flush with the surface
-        int waterDepth = fTerrainData[vertex] >> 11 & 0xFFF;
-        if (waterDepth > 1) {
-            const int CHUNK_SIZE = TILE_SIZE * 8;
-            ivec2 cam = ivec2(uboGlobal.cameraPos.xz / CHUNK_SIZE) * CHUNK_SIZE + CHUNK_SIZE / 2;
-            ivec2 d = ivec2(abs(worldPosition.xz - cam) / TILE_SIZE);
-            if (max(d.x, d.y) > int(uboGlobal.drawDistance / 8) * 8 + 3)
-                worldPosition.y -= waterDepth;
+        if (!sceneDynamicModel) {
+            // Clamp underwater vertices to the water surface along the draw distance border, excluding
+            // waterDepth == 1, which is used when the geometry already sits flush with the surface
+            int waterDepth = fTerrainData[vertex] >> 11 & 0xFFF;
+            if (waterDepth > 1) {
+                const int CHUNK_SIZE = TILE_SIZE * 8;
+                ivec2 cam = ivec2(uboGlobal.cameraPos.xz / CHUNK_SIZE) * CHUNK_SIZE + CHUNK_SIZE / 2;
+                ivec2 d = ivec2(abs(worldPosition.xz - cam) / TILE_SIZE);
+                if (max(d.x, d.y) > int(uboGlobal.drawDistance / 8) * 8 + 3)
+                    worldPosition.y -= waterDepth;
+            }
         }
 #endif
 

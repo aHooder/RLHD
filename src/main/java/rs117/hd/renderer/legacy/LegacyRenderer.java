@@ -1015,7 +1015,8 @@ public class LegacyRenderer implements Renderer {
 			plugin.hasLoggedIn = true;
 
 		// Draw 3d scene
-		if (plugin.hasLoggedIn && sceneContext != null && plugin.sceneViewport != null) {
+		boolean renderedScene = plugin.hasLoggedIn && sceneContext != null && plugin.sceneViewport != null;
+		if (renderedScene) {
 			// Before reading the SSBOs written to from postDrawScene() we must insert a barrier
 			if (computeMode == ComputeMode.OPENCL) {
 				clManager.finish();
@@ -1260,6 +1261,8 @@ public class LegacyRenderer implements Renderer {
 			frameTimer.begin(Timer.SWAP_BUFFERS);
 			plugin.awtContext.swapBuffers();
 			frameTimer.end(Timer.SWAP_BUFFERS);
+			if (renderedScene)
+				plugin.logShaderStartup();
 			drawManager.processDrawComplete(plugin::screenshot);
 		} catch (RuntimeException ex) {
 			// this is always fatal

@@ -124,6 +124,8 @@ public class DeveloperTools implements KeyListener {
 		keyManager.registerKeyListener(this);
 
 		clientThread.invokeLater(() -> {
+			if (!plugin.isActive() || plugin.isStartingUp())
+				return;
 			tileInfoOverlay.setActive(tileInfoOverlayEnabled);
 			frameTimerOverlay.setActive(frameTimingsOverlayEnabled);
 			shadowMapOverlay.setActive(shadowMapOverlayEnabled);

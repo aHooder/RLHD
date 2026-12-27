@@ -41,6 +41,7 @@ import net.runelite.client.callback.ClientThread;
 import org.lwjgl.BufferUtils;
 import org.lwjgl.opengl.*;
 import rs117.hd.HdPluginConfig;
+import rs117.hd.HdPlugin;
 import rs117.hd.utils.Props;
 import rs117.hd.utils.ResourcePath;
 
@@ -68,6 +69,9 @@ public class TextureManager {
 	private HdPluginConfig config;
 
 	@Inject
+	private HdPlugin plugin;
+
+	@Inject
 	private MaterialManager materialManager;
 
 	// Temporary variables for texture loading and generating material uniforms
@@ -81,28 +85,41 @@ public class TextureManager {
 		assert vanillaTexturesAvailable();
 		vanillaImage = new BufferedImage(128, 128, BufferedImage.TYPE_INT_ARGB);
 
+		var startupImage = vanillaImage;
 		TEXTURE_PATH.watch((path, first) -> {
 			if (first) return;
-
-			// Mark texture layers that need to be reloaded
-			String textureName = path.setExtension(null).getFilename();
-			if (!textureName.isEmpty()) {
-				for (var layer : materialManager.textureLayers) {
-					if (textureName.equals(layer.material.getTextureName())) {
-						log.debug("Texture changed: {}", path);
-						layer.needsUpload = true;
-						break;
+			clientThread.invoke(() -> {
+				if (vanillaImage != startupImage)
+					return;
+				String textureName = path.setExtension(null).getFilename();
+				if (!textureName.isEmpty()) {
+					for (var layer : materialManager.textureLayers) {
+						if (textureName.equals(layer.material.getTextureName())) {
+							log.debug("Texture changed: {}", path);
+							layer.needsUpload = true;
+							break;
+						}
 					}
 				}
-			}
-
-			// Debounce texture loading in case the same file change is triggered multiple times
-			if (debounce == null || debounce.cancel(false) || debounce.isDone())
-				debounce = executor.schedule(() -> clientThread.invoke(materialManager::uploadTextures), 100, TimeUnit.MILLISECONDS);
+				// Debounce uploads, but retain all dirty layers. Startup owns its in-flight batch.
+				if (debounce != null)
+					debounce.cancel(false);
+				debounce = executor.schedule(() -> clientThread.invoke(() -> {
+					if (vanillaImage != startupImage)
+						return true;
+					if (plugin.isStartingUp())
+						return false;
+					materialManager.uploadTextures();
+					return true;
+				}), 100, TimeUnit.MILLISECONDS);
+			});
 		});
 	}
 
 	public void shutDown() {
+		if (debounce != null)
+			debounce.cancel(false);
+		debounce = null;
 		pixelBuffer = null;
 		scaledImage = null;
 		vanillaImage = null;
@@ -192,32 +209,33 @@ public class TextureManager {
 		assert client.isClientThread() : "Not thread safe";
 
 		// Allocate resources for storing temporary image data
-		int numPixels = product(textureSize);
-		if (pixelBuffer == null || pixelBuffer.capacity() < numPixels)
-			pixelBuffer = BufferUtils.createIntBuffer(numPixels);
 		if (scaledImage == null || scaledImage.getWidth() != textureSize[0] || scaledImage.getHeight() != textureSize[1])
 			scaledImage = new BufferedImage(textureSize[0], textureSize[1], BufferedImage.TYPE_INT_ARGB);
 
-		// TODO: scale and transform on the GPU for better performance (would save 400+ ms)
+		resizeTexture(image, scaledImage, image != vanillaImage);
+		int[] pixels = ((DataBufferInt) scaledImage.getRaster().getDataBuffer()).getData();
+		uploadPixels(target, textureLayer, textureSize, pixels);
+	}
+
+	// Both images belong to the caller; this can run on a worker without touching GL or client state.
+	static void resizeTexture(BufferedImage image, BufferedImage output, boolean flip) {
 		AffineTransform t = new AffineTransform();
-		if (image != vanillaImage) {
-			// Flip non-vanilla textures horizontally to match vanilla UV orientation
-			t.translate(textureSize[1], 0);
+		if (flip) {
+			// Flip non-vanilla textures horizontally to match vanilla UV orientation.
+			t.translate(output.getWidth(), 0);
 			t.scale(-1, 1);
 		}
-		t.scale((double) textureSize[0] / image.getWidth(), (double) textureSize[1] / image.getHeight());
-		AffineTransformOp scaleOp = new AffineTransformOp(t, AffineTransformOp.TYPE_BICUBIC);
-		scaleOp.filter(image, scaledImage);
+		t.scale((double) output.getWidth() / image.getWidth(), (double) output.getHeight() / image.getHeight());
+		new AffineTransformOp(t, AffineTransformOp.TYPE_BICUBIC).filter(image, output);
+	}
 
-		int[] pixels = ((DataBufferInt) scaledImage.getRaster().getDataBuffer()).getData();
+	void uploadPixels(int target, int firstLayer, int[] textureSize, int[] pixels) {
+		assert client.isClientThread();
+		if (pixelBuffer == null || pixelBuffer.capacity() < pixels.length)
+			pixelBuffer = BufferUtils.createIntBuffer(pixels.length);
 		pixelBuffer.clear().put(pixels).flip();
-
-		// Go from TYPE_4BYTE_ABGR in the BufferedImage to RGBA
-		glTexSubImage3D(
-			target, 0, 0, 0,
-			textureLayer, textureSize[0], textureSize[1], 1,
-			GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, pixelBuffer
-		);
+		glTexSubImage3D(target, 0, 0, 0, firstLayer, textureSize[0], textureSize[1],
+			pixels.length / product(textureSize), GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, pixelBuffer);
 	}
 
 	public void setAnisotropicFilteringLevel() {

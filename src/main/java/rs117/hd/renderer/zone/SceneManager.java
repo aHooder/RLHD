@@ -169,6 +169,8 @@ public class SceneManager {
 
 	@Subscribe
 	public void onPostClientTick(PostClientTick event) {
+		if (plugin.isStartingUp())
+			return;
 		if (!root.isLoading && root.streamingGroup.getPendingCount() == 0)
 			root.processZoneRebuilds();
 

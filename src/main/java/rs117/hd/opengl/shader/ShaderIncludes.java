@@ -66,6 +66,13 @@ public class ShaderIncludes {
 	private final List<IncludeProcessor> includeProcessors = new ArrayList<>();
 	private final List<ResourcePath> includePaths = new ArrayList<>();
 	private final Map<String, IncludeSupplier> includeMap = new HashMap<>();
+	private final Set<String> excludedIncludes = new HashSet<>();
+
+	ShaderCompilationBatch compilationBatch;
+
+	public boolean isParallelCompilation() {
+		return compilationBatch != null;
+	}
 
 	public final Set<UniformBuffer<?>> uniformBuffers = new HashSet<>();
 
@@ -75,9 +82,11 @@ public class ShaderIncludes {
 
 	public ShaderIncludes copy() {
 		var clone = new ShaderIncludes();
+		clone.compilationBatch = compilationBatch;
 		clone.includeProcessors.addAll(includeProcessors);
 		clone.includePaths.addAll(includePaths);
 		clone.includeMap.putAll(includeMap);
+		clone.excludedIncludes.addAll(excludedIncludes);
 		clone.uniformBuffers.addAll(uniformBuffers);
 		return clone;
 	}
@@ -264,6 +273,8 @@ public class ShaderIncludes {
 	}
 
 	private String loadFileInternal(String path) throws ShaderException, IOException {
+		if (excludedIncludes.contains(path))
+			return "";
 		includeStack.push(includeList.size());
 		includeList.add(path);
 
@@ -313,6 +324,10 @@ public class ShaderIncludes {
 	public ShaderIncludes addIncludePath(ResourcePath includePath) {
 		includePaths.add(includePath.chroot());
 		return this;
+	}
+
+	public void excludeInclude(String path) {
+		excludedIncludes.add(path);
 	}
 
 	public ShaderIncludes addInclude(String identifier, IncludeSupplier supplier) {

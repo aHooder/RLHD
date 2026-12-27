@@ -27,6 +27,10 @@ package rs117.hd.scene;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import java.io.IOException;
+import java.awt.image.BufferedImage;
+import java.awt.image.DataBufferInt;
+import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -116,11 +120,24 @@ public class MaterialManager {
 
 	private FileWatcher.UnregisterCallback fileWatcher;
 
+	@Inject
+	private ScheduledExecutorService executor;
+
+	private Future<int[]> texturePreparation;
+	private int uploadedTextureLayers;
+	private boolean loadingTextures;
+
+
 	public void startUp() {
 		fileWatcher = MATERIALS_PATH.watch((path, isFirst) -> reload(isFirst));
 	}
 
 	public void shutDown() {
+		if (texturePreparation != null)
+			texturePreparation.cancel(true);
+		texturePreparation = null;
+		loadingTextures = false;
+		uploadedTextureLayers = 0;
 		if (fileWatcher != null)
 			fileWatcher.unregister();
 		fileWatcher = null;
@@ -163,6 +180,11 @@ public class MaterialManager {
 		}
 
 		clientThread.invoke(() -> {
+			if (!plugin.isActive())
+				return true;
+			// Keep the material/layer snapshot stable until startup has consumed all batches.
+			if (plugin.isStartingUp() && MATERIALS != null)
+				return false;
 			try {
 				sceneManager.getLoadingLock().lock();
 				sceneManager.completeAllStreaming();
@@ -171,6 +193,7 @@ public class MaterialManager {
 				sceneManager.getLoadingLock().unlock();
 				log.trace("loadingLock unlocked - holdCount: {}", sceneManager.getLoadingLock().getHoldCount());
 			}
+			return true;
 		});
 	}
 
@@ -373,7 +396,12 @@ public class MaterialManager {
 		}
 		textureManager.setAnisotropicFilteringLevel();
 
-		uploadTextures();
+		if (plugin.isStartingUp()) {
+			loadingTextures = true;
+			uploadedTextureLayers = 0;
+		} else {
+			uploadTextures();
+		}
 
 		boolean materialOrderChanged = true;
 		// TODO: Fix material loading issues with profile switching
@@ -426,42 +454,114 @@ public class MaterialManager {
 		}
 	}
 
+	// One batch in flight bounds heap/direct staging memory and keeps workers free of GL callbacks.
+	public float uploadStartupTextures() throws Exception {
+		assert client.isClientThread();
+		if (texturePreparation != null) {
+			if (!texturePreparation.isDone())
+				return (float) uploadedTextureLayers / Math.max(1, textureLayers.size());
+			int[] pixels = texturePreparation.get();
+			texturePreparation = null;
+			glActiveTexture(TEXTURE_UNIT_GAME);
+			glBindTexture(GL_TEXTURE_2D_ARRAY, texMaterialTextureArray);
+			textureManager.uploadPixels(GL_TEXTURE_2D_ARRAY, uploadedTextureLayers, textureResolution, pixels);
+			uploadedTextureLayers += pixels.length / product(textureResolution);
+			// Leave the next batch's client work for the following frame.
+			if (uploadedTextureLayers < textureLayers.size())
+				return (float) uploadedTextureLayers / textureLayers.size();
+		}
+		if (uploadedTextureLayers == textureLayers.size()) {
+			glActiveTexture(TEXTURE_UNIT_GAME);
+			glBindTexture(GL_TEXTURE_2D_ARRAY, texMaterialTextureArray);
+			glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
+			loadingTextures = false;
+			return 1;
+		}
+
+		int width = textureResolution[0], height = textureResolution[1];
+		// At most 16 layers or 8 MiB of output per batch (one layer minimum).
+		int count = Math.min(textureLayers.size() - uploadedTextureLayers,
+			Math.max(1, Math.min(16, 8 * 1024 * 1024 / (width * height * 4))));
+		String[] names = new String[count];
+		BufferedImage[] vanilla = new BufferedImage[count];
+		var provider = client.getTextureProvider();
+		double brightness = provider.getBrightness();
+		try {
+			provider.setBrightness(1);
+			for (int i = 0; i < count; i++) {
+				var layer = textureLayers.get(uploadedTextureLayers + i);
+				names[i] = layer.material.getTextureName();
+				int index = layer.material.vanillaTextureIndex;
+				if (index != -1) {
+					var image = textureManager.loadTexture(null, index);
+					if (image != null)
+						vanilla[i] = new BufferedImage(image.getColorModel(), image.copyData(null), false, null);
+				}
+				layer.needsUpload = false;
+			}
+		} finally {
+			provider.setBrightness(brightness);
+		}
+		texturePreparation = executor.submit(() -> {
+			int[] pixels = new int[count * width * height];
+			for (int i = 0; i < count; i++) {
+				if (Thread.currentThread().isInterrupted())
+					throw new InterruptedException();
+				try {
+					var image = names[i] == null ? null : textureManager.loadTexture(names[i]);
+					boolean flip = image != null;
+					if (image == null)
+						image = vanilla[i];
+					if (image == null) {
+						log.warn("Missing texture: '{}'", names[i]);
+						continue;
+					}
+					var scaled = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
+					TextureManager.resizeTexture(image, scaled, flip);
+					int[] layerPixels = ((DataBufferInt) scaled.getRaster().getDataBuffer()).getData();
+					System.arraycopy(layerPixels, 0, pixels, i * width * height, layerPixels.length);
+				} catch (Exception ex) {
+					log.warn("Failed to prepare texture '{}':", names[i], ex);
+				}
+			}
+			return pixels;
+		});
+		return (float) uploadedTextureLayers / textureLayers.size();
+	}
+
 	public void uploadTextures() {
 		assert client.isClientThread();
-		if (texMaterialTextureArray == 0)
+		if (texMaterialTextureArray == 0 || loadingTextures)
 			return;
 
-		// Set brightness to 1 to upload unmodified vanilla textures
+		boolean uploaded = false;
 		var textureProvider = client.getTextureProvider();
 		double vanillaBrightness = textureProvider.getBrightness();
 		textureProvider.setBrightness(1);
-
-		boolean uploadedAnything = false;
-		for (var layer : textureLayers) {
-			if (!layer.needsUpload)
-				continue;
-
-			var material = layer.material;
-			var image = textureManager.loadTexture(material.getTextureName(), material.vanillaTextureIndex);
-			if (image == null)
-				continue;
-
-			try {
-				if (!uploadedAnything) {
-					glActiveTexture(TEXTURE_UNIT_GAME);
-					glBindTexture(GL_TEXTURE_2D_ARRAY, texMaterialTextureArray);
-					uploadedAnything = true;
+		try {
+			glActiveTexture(TEXTURE_UNIT_GAME);
+			glBindTexture(GL_TEXTURE_2D_ARRAY, texMaterialTextureArray);
+			for (int i = 0; i < textureLayers.size(); i++) {
+				var layer = textureLayers.get(i);
+				if (layer.needsUpload) {
+					var material = layer.material;
+					try {
+						var image = textureManager.loadTexture(material.getTextureName(), material.vanillaTextureIndex);
+						if (image != null) {
+							textureManager.uploadTexture(GL_TEXTURE_2D_ARRAY, material.textureLayer, textureResolution, image);
+							layer.needsUpload = false;
+							uploaded = true;
+						}
+					} catch (Exception ex) {
+						log.error("Failed to upload texture {}:", material, ex);
+					}
 				}
-				textureManager.uploadTexture(GL_TEXTURE_2D_ARRAY, material.textureLayer, textureResolution, image);
-			} catch (Exception ex) {
-				log.error("Failed to upload texture {}:", material, ex);
 			}
+		} finally {
+			// Never leave vanilla texture brightness modified, even if loading fails.
+			textureProvider.setBrightness(vanillaBrightness);
 		}
-
-		// Reset the texture brightness
-		textureProvider.setBrightness(vanillaBrightness);
-
-		if (uploadedAnything)
+		if (uploaded)
 			glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
 	}
 
