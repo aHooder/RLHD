@@ -10,19 +10,17 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import net.runelite.api.Client;
-import net.runelite.api.Model;
+import net.runelite.api.*;
 import net.runelite.client.eventbus.EventBus;
 import net.runelite.client.events.PluginMessage;
 import org.junit.After;
@@ -33,18 +31,16 @@ import rs117.hd.scene.PluginAtmosphereRegistry;
 import rs117.hd.scene.environments.Environment;
 import rs117.hd.utils.ColorUtils;
 
-import static rs117.hd.api.HdApiTest.request;
-import static rs117.hd.api.HdApiTest.route;
-import static rs117.hd.api.HdApiTest.messageName;
-import static rs117.hd.api.HdApiTest.payload;
-
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
+import static rs117.hd.api.HdApiTest.messageName;
+import static rs117.hd.api.HdApiTest.payload;
 import static rs117.hd.api.HdApiTest.plainModel;
+import static rs117.hd.api.HdApiTest.request;
+import static rs117.hd.api.HdApiTest.route;
 
 /**
  * The API used from many threads at once, as other plugins may post from their own threads, and render threads read
@@ -185,7 +181,7 @@ public class HdApiThreadingTest {
 	public void subscriptionNoticesMayCallBackIntoTheApi() throws Exception {
 		List<Boolean> seen = new CopyOnWriteArrayList<>();
 		var subscriber = eventBus.register(
-			HdApi.HdSubscriptionChanged.class,
+			HdSubscriptionChanged.class,
 			change -> {
 				seen.add(api.hasSubscriberFor(change.event));
 				api.sendEvent(change.event, Map.of());

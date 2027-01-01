@@ -5,15 +5,14 @@ import java.awt.Color;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Array;
 import java.lang.reflect.Proxy;
-import java.util.List;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.CopyOnWriteArrayList;
-import net.runelite.api.Client;
-import net.runelite.api.Model;
+import java.util.concurrent.ScheduledExecutorService;
+import net.runelite.api.*;
 import net.runelite.client.eventbus.EventBus;
 import net.runelite.client.eventbus.Subscribe;
 import net.runelite.client.events.PluginMessage;
@@ -80,7 +79,7 @@ public class HdApiTest {
 	 */
 	public static class Inbox {
 		final List<PluginMessage> messages = new CopyOnWriteArrayList<>();
-		final List<HdApi.HdSubscriptionChanged> subscriptionChanges = new CopyOnWriteArrayList<>();
+		final List<HdSubscriptionChanged> subscriptionChanges = new CopyOnWriteArrayList<>();
 
 		@Subscribe
 		public void onPluginMessage(PluginMessage message) {
@@ -89,8 +88,8 @@ public class HdApiTest {
 		}
 
 		@Subscribe
-		public void onHdSubscriptionChanged(HdApi.HdSubscriptionChanged event) {
-			subscriptionChanges.add(new HdApi.HdSubscriptionChanged(event.event, Set.copyOf(event.subscribers)));
+		public void onHdSubscriptionChanged(HdSubscriptionChanged event) {
+			subscriptionChanges.add(new HdSubscriptionChanged(event.event, Set.copyOf(event.subscribers)));
 		}
 
 		PluginMessage only() {
@@ -998,7 +997,8 @@ public class HdApiTest {
 
 	@Test
 	public void nestedSubscriptionChangesObserveCurrentState() {
-		var listener = eventBus.register(HdApi.HdSubscriptionChanged.class, change -> {
+		var listener = eventBus.register(
+			HdSubscriptionChanged.class, change -> {
 			if (change.subscribers.equals(Set.of("a")))
 				post(from("b"), "subscribe:startup");
 		}, 10);
@@ -1015,7 +1015,8 @@ public class HdApiTest {
 	@Test
 	public void subscriptionListenerCanWaitForAnotherThreadToSubscribe() {
 		var worker = java.util.concurrent.Executors.newSingleThreadExecutor();
-		var listener = eventBus.register(HdApi.HdSubscriptionChanged.class, change -> {
+		var listener = eventBus.register(
+			HdSubscriptionChanged.class, change -> {
 			if (!change.subscribers.equals(Set.of("a")))
 				return;
 			try {
@@ -1303,8 +1304,8 @@ public class HdApiTest {
 
 	@Test
 	public void subscriptionNoticeAndSetAreReused() {
-		var notices = new java.util.ArrayList<HdApi.HdSubscriptionChanged>();
-		var listener = eventBus.register(HdApi.HdSubscriptionChanged.class, notices::add, 0);
+		var notices = new java.util.ArrayList<HdSubscriptionChanged>();
+		var listener = eventBus.register(HdSubscriptionChanged.class, notices::add, 0);
 		try {
 			post(from("a"), "subscribe:startup");
 			post(from("a"), "unsubscribe:startup");

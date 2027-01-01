@@ -34,6 +34,10 @@ public class HdApi {
 	static final String SELF = "117hd";
 	static final String BROADCAST = "*";
 
+	// Include retained results and previous sessions: restarting must not bypass these limits.
+	private static final int MAX_ASYNC_REQUESTS = 64;
+	private static final int MAX_ASYNC_REQUESTS_PER_SENDER = 16;
+
 	public enum Type {
 		subscribe,
 		unsubscribe,
@@ -93,14 +97,6 @@ public class HdApi {
 		final String messageName = "error:" + name();
 	}
 
-	/** Synchronous invalidation notice. The shared concurrent set reflects current state, not a snapshot. */
-	@RequiredArgsConstructor
-	public static final class HdSubscriptionChanged {
-		public final Event event;
-		// Internal readers must not modify this set. Nested notifications may observe newer state.
-		public final Set<String> subscribers;
-	}
-
 	@Inject
 	private Client client;
 
@@ -130,9 +126,6 @@ public class HdApi {
 	private final Object lifecycle = new Object();
 	private volatile Session session;
 	private boolean restartRequested;
-	// Include retained results and previous sessions: restarting must not bypass these limits.
-	private static final int MAX_ASYNC_REQUESTS = 256;
-	private static final int MAX_ASYNC_REQUESTS_PER_SENDER = 64;
 	private final Map<String, Integer> asyncRequestsBySender = new HashMap<>();
 	private int asyncRequests;
 
@@ -149,10 +142,14 @@ public class HdApi {
 		var events = new HashSet<String>();
 		for (Command command : Command.values()) {
 			REQUESTS.put(command.requestName, new Request(Type.command, command));
-			commands.put(command.name(), Map.of(
-				"async", command.isAsync,
-				"result", command.expectsResult,
-				"clientThread", command.requiresClientThread));
+			commands.put(
+				command.name(),
+				Map.of(
+					"async", command.isAsync,
+					"result", command.expectsResult,
+					"clientThread", command.requiresClientThread
+				)
+			);
 		}
 		for (Event event : Event.values()) {
 			events.add(event.name());
@@ -160,8 +157,12 @@ public class HdApi {
 			REQUESTS.put("unsubscribe:" + event.name(), new Request(Type.unsubscribe, event));
 			REQUESTS.put(event.messageName, new Request(Type.event, event));
 		}
-		CAPABILITIES = Map.of("commands", Map.copyOf(commands), "events", Set.copyOf(events),
-			"maxAsyncRequests", MAX_ASYNC_REQUESTS, "maxAsyncRequestsPerSender", MAX_ASYNC_REQUESTS_PER_SENDER);
+		CAPABILITIES = Map.of(
+			"commands", Map.copyOf(commands),
+			"events", Set.copyOf(events),
+			"maxAsyncRequests", MAX_ASYNC_REQUESTS,
+			"maxAsyncRequestsPerSender", MAX_ASYNC_REQUESTS_PER_SENDER
+		);
 	}
 
 	/** Internal result ownership; only JDK Function/Runnable interfaces cross the plugin boundary. */
