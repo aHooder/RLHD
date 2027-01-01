@@ -133,6 +133,7 @@ import rs117.hd.utils.PopupUtils;
 import rs117.hd.utils.Props;
 import rs117.hd.utils.ResourcePath;
 import rs117.hd.utils.ShaderRecompile;
+import rs117.hd.utils.ToneMappingUtils;
 import rs117.hd.utils.buffer.GLBuffer;
 import rs117.hd.utils.collections.ConcurrentPool;
 import rs117.hd.utils.collections.PooledArrayType;
@@ -431,6 +432,8 @@ public class HdPlugin extends Plugin {
 	public boolean configPetLights;
 	public boolean configThrallLights;
 	public boolean configSpotanimLights;
+	public boolean configNonCombatSpellLights;
+	public boolean configTeleportLights;
 	public boolean configObjectLights;
 	public boolean configHideFakeShadows;
 	public boolean configLegacyGreyColors;
@@ -719,6 +722,7 @@ public class HdPlugin extends Plugin {
 					}
 				}
 
+				vars.update();
 				updateCachedConfigs();
 				developerTools.activate();
 
@@ -982,6 +986,11 @@ public class HdPlugin extends Plugin {
 			.addInclude("VERSION_HEADER", OSType.getOSType() == OSType.Linux ? LINUX_VERSION_HEADER : WINDOWS_VERSION_HEADER)
 			.define("UI_SCALING_MODE", config.uiScalingMode())
 			.define("COLOR_BLINDNESS", config.colorBlindness())
+			.define("TONE_MAPPING_SOFTNESS_SCALE", ToneMappingUtils.SOFTNESS_SCALE)
+			.define("TONE_MAPPING_EPSILON", ToneMappingUtils.EPSILON)
+			.define("TONE_MAPPING_SHAPE", ToneMappingUtils.approximateShape())
+			.define("TONE_MAPPING_CHROMA_U", ToneMappingUtils.CHROMA_U)
+			.define("TONE_MAPPING_CHROMA_V", ToneMappingUtils.CHROMA_V)
 			.define("APPLY_COLOR_FILTER", configColorFilter != ColorFilter.NONE)
 			.define("MATERIAL_COUNT", MaterialManager.MATERIALS.length)
 			.define("WATER_TYPE_COUNT", waterTypeManager.uboWaterTypes.getCount())
@@ -1824,6 +1833,8 @@ public class HdPlugin extends Plugin {
 		configPetLights = config.petLights();
 		configThrallLights = config.thrallLights();
 		configSpotanimLights = config.spotanimLights();
+		configNonCombatSpellLights = config.nonCombatSpellLights();
+		configTeleportLights = config.teleportLights();
 		configObjectLights = config.objectLights();
 		configVanillaShadowMode = config.vanillaShadowMode();
 		configHideFakeShadows = configVanillaShadowMode != VanillaShadowMode.SHOW;
@@ -1964,9 +1975,14 @@ public class HdPlugin extends Plugin {
 								return;
 							case KEY_SEASONAL_THEME:
 							case KEY_SEASONAL_HEMISPHERE:
+							case KEY_SEASONAL_FOLIAGE:
 							case KEY_GROUND_BLENDING:
 							case KEY_GROUND_TEXTURES:
+							case KEY_MODEL_TEXTURES:
+							case KEY_INFERNAL_CAPE:
 								reloadTileOverrides = true;
+								reloadModelOverrides = true;
+								reloadEnvironments = true;
 								break;
 							case KEY_COLOR_FILTER:
 								if (configColorFilter == ColorFilter.NONE || configColorFilterPrevious == ColorFilter.NONE)
@@ -2220,6 +2236,7 @@ public class HdPlugin extends Plugin {
 		if (ctx != null)
 			ctx.scene.setMinLevel(ctx.isInChambersOfXeric ? client.getPlane() : ctx.scene.getMinLevel());
 
+		vars.update();
 		gamevalManager.update();
 		DestructibleHandler.flushPendingDestruction();
 	}
