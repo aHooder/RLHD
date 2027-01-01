@@ -51,19 +51,19 @@ public class HdApi {
 		final String messageName = "event:" + name();
 	}
 
+	private static final int ASYNC = 1;
+	private static final int VOID = 2;
+	private static final int CLIENT_THREAD = 4;
+
 	public enum Command {
 		ping,
-		pingAsync(Command.ASYNC),
+		pingAsync(ASYNC),
 		capabilities,
-		setObjectId(Command.VOID | Command.CLIENT_THREAD),
-		setUnlit(Command.VOID | Command.CLIENT_THREAD),
-		setFog(Command.VOID),
-		setLight(Command.VOID),
+		setObjectId(VOID | CLIENT_THREAD),
+		setUnlit(VOID | CLIENT_THREAD),
+		setFog(VOID),
+		setLight(VOID),
 		;
-
-		private static final int VOID = 2;
-		private static final int ASYNC = 1;
-		private static final int CLIENT_THREAD = 4;
 
 		final String requestName = "command:" + name();
 		final String resultName = "result:" + name();
