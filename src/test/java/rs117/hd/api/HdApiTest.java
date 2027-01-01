@@ -962,6 +962,38 @@ public class HdApiTest {
 	}
 
 	@Test
+	public void nestedRepliesDoNotOverwriteOuterEnvelopeAndSequentialRepliesReuseIt() {
+		List<PluginMessage> identities = new java.util.ArrayList<>();
+		var listener = eventBus.register(PluginMessage.class, message -> {
+			if (!HdApi.SELF.equals(message.getData().get("sender")) || !message.getName().equals("result:ping"))
+				return;
+			identities.add(message);
+			if ("outer".equals(message.getData().get("id"))) {
+				post(from("b"), "command:ping:inner");
+				assertEquals("outer", message.getData().get("id"));
+				assertEquals("a", message.getData().get("target"));
+				try {
+					message.getData().put("target", "corrupted");
+					throw new AssertionError("Outgoing envelopes must be read-only");
+				} catch (UnsupportedOperationException expected) {
+					// Only HD may update a borrowed envelope.
+				}
+			}
+		}, 10);
+		try {
+			post(from("a"), "command:ping:outer");
+			post(from("a"), "command:ping:next");
+			assertEquals(3, identities.size());
+			assertTrue(identities.get(0) != identities.get(1));
+			assertSame(identities.get(0), identities.get(2));
+			assertNull(identities.get(0).getData().get("data"));
+			assertNull(identities.get(0).getData().get("target"));
+		} finally {
+			eventBus.unregister(listener);
+		}
+	}
+
+	@Test
 	public void nestedSubscriptionChangesAreDeliveredInOrder() {
 		var listener = eventBus.register(HdApi.HdSubscriptionChanged.class, change -> {
 			if (change.subscribers.equals(Set.of("a")))

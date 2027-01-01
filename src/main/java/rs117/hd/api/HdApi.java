@@ -156,6 +156,21 @@ public class HdApi {
 		}
 	}
 
+	private static final class Outbound {
+		final Map<String, Object> envelope = new HashMap<>();
+		final PluginMessage message;
+
+		Outbound(String name) {
+			envelope.put("sender", SELF);
+			envelope.put("target", null);
+			envelope.put("id", null);
+			envelope.put("data", null);
+			message = new PluginMessage(NAMESPACE, name, Collections.unmodifiableMap(envelope));
+		}
+	}
+
+	// Only fixed outgoing names enter this pool. Nested dispatch borrows another envelope.
+	private final ThreadLocal<Map<String, ArrayDeque<Outbound>>> outbound = ThreadLocal.withInitial(HashMap::new);
 
 	public void startUp() {
 		clear();
@@ -399,11 +414,27 @@ public class HdApi {
 	}
 
 	private void send(String target, String name, @Nullable Object id, Map<String, Object> data) {
-		Map<String, Object> envelope = new HashMap<>();
-		envelope.put("sender", SELF);
-		envelope.put("target", target);
-		envelope.put("id", id);
-		envelope.put("data", data);
-		eventBus.post(new PluginMessage(NAMESPACE, name, Collections.unmodifiableMap(envelope)));
+		var pools = outbound.get();
+		var pool = pools.get(name);
+		if (pool == null) {
+			pool = new ArrayDeque<>();
+			pools.put(name, pool);
+		}
+		Outbound message = pool.pollFirst();
+		if (message == null)
+			message = new Outbound(name);
+		message.envelope.put("target", target);
+		message.envelope.put("id", id);
+		message.envelope.put("data", data);
+		try {
+			eventBus.post(message.message);
+		} finally {
+			// Do not retain another plugin's objects in the thread-local pool.
+			message.envelope.put("target", null);
+			message.envelope.put("id", null);
+			message.envelope.put("data", null);
+			if (pool.size() < 4)
+				pool.addFirst(message);
+		}
 	}
 }
