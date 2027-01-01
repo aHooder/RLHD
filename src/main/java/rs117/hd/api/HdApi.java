@@ -796,11 +796,7 @@ public class HdApi {
 		@Nullable Command command, @Nullable AsyncResult result, @Nullable Runnable inputRelease
 	) {
 		var pools = outbound.get();
-		var pool = pools.get(name);
-		if (pool == null) {
-			pool = new ArrayDeque<>();
-			pools.put(name, pool);
-		}
+		var pool = pools.computeIfAbsent(name, k -> new ArrayDeque<>());
 		Outbound message = pool.pollFirst();
 		if (message == null)
 			message = new Outbound(name);
