@@ -1201,12 +1201,17 @@ public class HdApiTest {
 		assertEquals("error:protocol:1", messageName(inbox.only()));
 	}
 
-	@Test(expected = AssertionError.class)
-	public void modelCommandsAssertClientThreadRequirement() {
-		org.junit.Assume.assumeTrue(HdApi.class.desiredAssertionStatus());
+	@Test
+	public void modelCommandsRejectWrongThreadAndAssertWhenEnabled() {
 		when(client.isClientThread()).thenReturn(false);
 		try {
-			api.onPluginMessage(request(from("a"), "command:setUnlit", Map.of("models", new Model[0], "unlit", true)));
+			try {
+				api.onPluginMessage(request(from("a"), "command:setUnlit", Map.of("models", new Model[0], "unlit", true)));
+				assertFalse(HdApi.class.desiredAssertionStatus());
+			} catch (AssertionError expected) {
+				assertTrue(HdApi.class.desiredAssertionStatus());
+			}
+			assertEquals("error:protocol", messageName(inbox.only()));
 		} finally {
 			when(client.isClientThread()).thenReturn(true);
 		}

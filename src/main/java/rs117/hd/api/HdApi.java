@@ -142,6 +142,7 @@ public class HdApi {
 
 		public final boolean isAsync;
 		public final boolean expectsResult;
+		// Applies to synchronous receipt only; async implementations own their scheduling.
 		public final boolean requiresClientThread;
 	}
 
@@ -421,7 +422,11 @@ public class HdApi {
 				break;
 			case command:
 				Command command = (Command) request.operation;
-				assert !command.requiresClientThread || client.isClientThread() : command + " requires the client thread";
+				if (!isAsync(command) && command.requiresClientThread && !client.isClientThread()) {
+					fail(sender, Error.protocol, id, name, command + " requires the client thread");
+					assert false : command + " requires the client thread";
+					return;
+				}
 				if (isAsync(command) && id == null) {
 					fail(sender, Error.protocol, null, name, "Asynchronous commands require an id");
 					return;
