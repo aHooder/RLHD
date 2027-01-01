@@ -962,6 +962,43 @@ public class HdApiTest {
 	}
 
 	@Test
+	public void nestedSubscriptionChangesAreDeliveredInOrder() {
+		var listener = eventBus.register(HdApi.HdSubscriptionChanged.class, change -> {
+			if (change.subscribers.equals(Set.of("a")))
+				post(from("b"), "subscribe:startup");
+		}, 10);
+		try {
+			post(from("a"), "subscribe:startup");
+			assertEquals(2, inbox.subscriptionChanges.size());
+			assertEquals(Set.of("a"), inbox.subscriptionChanges.get(0).subscribers);
+			assertEquals(Set.of("a", "b"), inbox.subscriptionChanges.get(1).subscribers);
+		} finally {
+			eventBus.unregister(listener);
+		}
+	}
+
+	@Test
+	public void subscriptionListenerCanWaitForAnotherThreadToSubscribe() {
+		var worker = java.util.concurrent.Executors.newSingleThreadExecutor();
+		var listener = eventBus.register(HdApi.HdSubscriptionChanged.class, change -> {
+			if (!change.subscribers.equals(Set.of("a")))
+				return;
+			try {
+				worker.submit(() -> post(from("b"), "subscribe:startup")).get(2, java.util.concurrent.TimeUnit.SECONDS);
+			} catch (Exception ex) {
+				throw new AssertionError("Subscription callbacks must not hold the registry lock", ex);
+			}
+		}, 10);
+		try {
+			post(from("a"), "subscribe:startup");
+			assertEquals(Set.of("a", "b"), inbox.subscriptionChanges.get(1).subscribers);
+		} finally {
+			eventBus.unregister(listener);
+			worker.shutdownNow();
+		}
+	}
+
+	@Test
 	public void oldAsyncResultsAreIgnoredAfterRestart() {
 		post(from("a"), "command:ping:old", Map.of("later", true));
 		api.shutDown();

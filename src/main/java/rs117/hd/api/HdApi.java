@@ -3,6 +3,7 @@ package rs117.hd.api;
 import com.google.common.collect.HashMultimap;
 import com.google.common.collect.SetMultimap;
 import java.awt.Color;
+import java.util.ArrayDeque;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
@@ -104,7 +105,8 @@ public class HdApi {
 
 	/**
 	 * Posted on the {@link EventBus} whenever an event's subscribers change, so that whatever produces a heavy event
-	 * only does the work while someone is listening.
+	 * only does the work while someone is listening. Delivered in mutation order by the current notification
+	 * drainer, outside the subscription lock. Nested/concurrent changes are delivered after the current notification.
 	 */
 	@RequiredArgsConstructor
 	public static final class HdSubscriptionChanged {
@@ -133,6 +135,8 @@ public class HdApi {
 	private PluginAtmosphereRegistry pluginAtmosphere;
 
 	private final SetMultimap<Event, String> subscribers = HashMultimap.create();
+	private final ArrayDeque<HdSubscriptionChanged> subscriptionChanges = new ArrayDeque<>();
+	private boolean notifyingSubscriptions;
 	private volatile Object session;
 
 	@RequiredArgsConstructor
@@ -170,6 +174,7 @@ public class HdApi {
 	private void clear() {
 		synchronized (subscribers) {
 			subscribers.clear();
+			subscriptionChanges.clear();
 		}
 		pluginModels.clear();
 		pluginAtmosphere.clear();
@@ -251,8 +256,30 @@ public class HdApi {
 	private void setSubscribed(String sender, Event event, boolean subscribe) {
 		synchronized (subscribers) {
 			boolean changed = subscribe ? subscribers.put(event, sender) : subscribers.remove(event, sender);
-			if (changed)
-				eventBus.post(new HdSubscriptionChanged(event, Set.copyOf(subscribers.get(event))));
+			if (!changed)
+				return;
+			subscriptionChanges.addLast(new HdSubscriptionChanged(event, Set.copyOf(subscribers.get(event))));
+			if (notifyingSubscriptions)
+				return;
+			notifyingSubscriptions = true;
+		}
+		try {
+			while (true) {
+				HdSubscriptionChanged change;
+				synchronized (subscribers) {
+					change = subscriptionChanges.pollFirst();
+					if (change == null) {
+						notifyingSubscriptions = false;
+						return;
+					}
+				}
+				eventBus.post(change);
+			}
+		} catch (Throwable ex) {
+			synchronized (subscribers) {
+				notifyingSubscriptions = false;
+			}
+			throw ex;
 		}
 	}
 
