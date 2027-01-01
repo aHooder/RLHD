@@ -59,8 +59,10 @@ import rs117.hd.scene.PluginAtmosphereRegistry;
  * Request IDs should be unique across restarts while old replies can still arrive. Clear pending requests on
  * shutdown and ignore unmatched replies. IDs correlate requests; they do not deduplicate repeated commands.
  * Broadcast requests can produce multiple replies, one per recipient. HD suppresses asynchronous replies from an
- * earlier HD session, but this does not cancel work already running. Async implementations must prevent old work
- * from changing a new session's state. Requests posted after restart belong to the new session, even if prepared
+ * earlier HD session. Shutdown stops admission immediately, then clears state and emits shutdown after admitted
+ * calls return. Restart waits for that drain without blocking a calling thread. Already admitted callbacks may
+ * finish before the shutdown event. Async workers must only compute results using owned/borrowed inputs, not mutate
+ * live API/renderer state; applying a result must happen inside the session admission in its completion handler. Requests posted after restart belong to the new session, even if prepared
  * earlier: callers must discard queued requests on shutdown when that would be inappropriate.
  * <p>
  * Startup and shutdown events are broadcast unconditionally. Other sendEvent calls broadcast once if anyone is
@@ -111,7 +113,8 @@ public class HdApi {
 
 	public enum Event {
 		startup,
-		shutdown;
+		shutdown,
+		;
 
 		final String messageName = "event:" + name();
 	}
@@ -136,7 +139,8 @@ public class HdApi {
 
 	public enum Error {
 		protocol,
-		exception;
+		exception,
+		;
 
 		final String messageName = "error:" + name();
 	}
@@ -175,7 +179,14 @@ public class HdApi {
 	private final SetMultimap<Event, String> subscribers = HashMultimap.create();
 	private final ArrayDeque<HdSubscriptionChanged> subscriptionChanges = new ArrayDeque<>();
 	private boolean notifyingSubscriptions;
-	private volatile Object session;
+	private static final class Session {
+		boolean accepting = true;
+		int calls;
+	}
+
+	private final Object lifecycle = new Object();
+	private volatile Session session;
+	private boolean restartRequested;
 
 	@RequiredArgsConstructor
 	private static final class Request {
@@ -218,17 +229,87 @@ public class HdApi {
 	private final ThreadLocal<Map<String, ArrayDeque<Outbound>>> outbound = ThreadLocal.withInitial(HashMap::new);
 
 	public void startUp() {
-		clear();
-		session = new Object();
+		Session opened;
+		synchronized (lifecycle) {
+			if (session != null) {
+				if (!session.accepting)
+					restartRequested = true;
+				return;
+			}
+			opened = openSession();
+		}
+		try {
+			send(BROADCAST, Event.startup.messageName, null, Map.of());
+		} finally {
+			leave(opened);
+		}
+	}
+
+	// Called under lifecycle; registration itself does not invoke subscribers.
+	private Session openSession() {
+		Session opened = new Session();
+		opened.calls = 1; // Include startup notification in the drain.
+		session = opened;
 		eventBus.register(this);
-		send(BROADCAST, Event.startup.messageName, null, Map.of());
+		return opened;
 	}
 
 	public void shutDown() {
-		session = null;
-		send(BROADCAST, Event.shutdown.messageName, null, Map.of());
-		eventBus.unregister(this);
+		Session closing;
+		synchronized (lifecycle) {
+			restartRequested = false;
+			closing = session;
+			if (closing == null || !closing.accepting)
+				return;
+			closing.accepting = false;
+			eventBus.unregister(this);
+			if (closing.calls != 0)
+				return;
+		}
+		finishShutdown();
+	}
+
+	// Admission is atomic with shutdown, but no API callback runs with lifecycle held.
+	private boolean enter(Session expected) {
+		synchronized (lifecycle) {
+			if (expected == null || session != expected || !expected.accepting)
+				return false;
+			expected.calls++;
+			return true;
+		}
+	}
+
+	private void leave(Session entered) {
+		synchronized (lifecycle) {
+			assert entered.calls > 0;
+			if (--entered.calls != 0 || entered.accepting)
+				return;
+		}
+		finishShutdown();
+	}
+
+	private void finishShutdown() {
+		// All admitted calls have returned. Old async completions cannot enter this session again.
 		clear();
+		Session opened = null;
+		try {
+			send(BROADCAST, Event.shutdown.messageName, null, Map.of());
+		} finally {
+			synchronized (lifecycle) {
+				session = null;
+				if (restartRequested) {
+					restartRequested = false;
+					opened = openSession();
+				}
+			}
+			if (opened != null) {
+				try {
+					send(BROADCAST, Event.startup.messageName, null, Map.of());
+				} finally {
+					leave(opened);
+				}
+			}
+		}
 	}
 
 	private void clear() {
@@ -248,16 +329,32 @@ public class HdApi {
 
 	/** Broadcast once if any plugin has expressed interest. */
 	public void sendEvent(Event event, Map<String, Object> data) {
-		if (session != null && hasSubscriberFor(event))
-			send(BROADCAST, event.messageName, null, data);
+		Session current = session;
+		if (!enter(current))
+			return;
+		try {
+			if (hasSubscriberFor(event))
+				send(BROADCAST, event.messageName, null, data);
+		} finally {
+			leave(current);
+		}
 	}
 
 	@Subscribe
 	public void onPluginMessage(PluginMessage message) {
-		Object requestSession = session;
-		if (requestSession == null || !NAMESPACE.equals(message.getNamespace()))
+		if (!NAMESPACE.equals(message.getNamespace()))
 			return;
+		Session current = session;
+		if (!enter(current))
+			return;
+		try {
+			receive(current, message);
+		} finally {
+			leave(current);
+		}
+	}
 
+	private void receive(Session requestSession, PluginMessage message) {
 		var envelope = message.getData();
 		Object senderValue = envelope.get("sender");
 		if (SELF.equals(senderValue))
@@ -343,22 +440,25 @@ public class HdApi {
 		}
 	}
 
-	private void run(Object requestSession, String sender, Command command, @Nullable Object id, Map<String, Object> data) {
+	private void run(Session requestSession, String sender, Command command, @Nullable Object id, Map<String, Object> data) {
 		try {
 			if (isAsync(command)) {
 				// The caller may reuse its map as soon as post returns. Mutable values need command-specific ownership.
 				executeAsync(sender, command, new HashMap<>(data)).whenComplete((value, ex) -> {
-					if (session == requestSession)
+					if (!enter(requestSession))
+						return;
+					try {
 						complete(sender, command, id, value, ex);
+					} finally {
+						leave(requestSession);
+					}
 				});
 			} else {
 				Map<String, Object> value = execute(sender, command, data);
-				if (session == requestSession)
-					complete(sender, command, id, value, null);
+				complete(sender, command, id, value, null);
 			}
 		} catch (Exception ex) {
-			if (session == requestSession)
-				complete(sender, command, id, null, ex);
+			complete(sender, command, id, null, ex);
 		}
 	}
 

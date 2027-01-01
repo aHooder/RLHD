@@ -41,6 +41,7 @@ public class HdApiTest {
 	public static class TestHdApi extends HdApi {
 		final List<CompletableFuture<Map<String, Object>>> pending = new CopyOnWriteArrayList<>();
 		volatile boolean pingIsAsync;
+		volatile Runnable beforeExecute;
 		final List<Map<String, Object>> asyncInputs = new CopyOnWriteArrayList<>();
 
 		@Override
@@ -50,6 +51,9 @@ public class HdApiTest {
 
 		@Override
 		Map<String, Object> execute(String sender, Command command, Map<String, Object> data) {
+			Runnable before = beforeExecute;
+			if (before != null)
+				before.run();
 			if (data.containsKey("throw"))
 				throw new IllegalStateException("thrown on purpose");
 			return super.execute(sender, command, data);
@@ -1074,4 +1078,57 @@ public class HdApiTest {
 		api.sendEvent(HdApi.Event.startup, Map.of());
 		assertTrue(inbox.messages.isEmpty());
 	}
+	@Test
+	public void shutdownDrainsAdmittedMutationsBeforeRestart() throws Exception {
+		var entered = new java.util.concurrent.CountDownLatch(1);
+		var resume = new java.util.concurrent.CountDownLatch(1);
+		var worker = java.util.concurrent.Executors.newSingleThreadExecutor();
+		api.beforeExecute = () -> {
+			entered.countDown();
+			try {
+				assertTrue(resume.await(2, java.util.concurrent.TimeUnit.SECONDS));
+			} catch (InterruptedException ex) {
+				throw new AssertionError(ex);
+			}
+		};
+		try {
+			var call = worker.submit(() -> post(from("a"), "command:setFog", Map.of("depth", 50)));
+			assertTrue(entered.await(2, java.util.concurrent.TimeUnit.SECONDS));
+			api.shutDown();
+			api.startUp();
+			post(from("a"), "subscribe:startup");
+			assertTrue(inbox.messages.isEmpty());
+			resume.countDown();
+			call.get(2, java.util.concurrent.TimeUnit.SECONDS);
+			assertEquals(0, withFog(area(0, 0)).fogDepth, 0);
+			assertFalse(api.hasSubscriberFor(HdApi.Event.startup));
+			assertEquals(2, inbox.messages.size());
+			assertEquals("event:shutdown", inbox.messages.get(0).getName());
+			assertEquals("event:startup", inbox.messages.get(1).getName());
+		} finally {
+			api.beforeExecute = null;
+			resume.countDown();
+			worker.shutdownNow();
+		}
+	}
+
+	@Test
+	public void nestedShutdownWaitsForReplyDeliveryToFinish() {
+		var listener = eventBus.register(PluginMessage.class, message -> {
+			if (message.getName().equals("result:ping")) {
+				api.shutDown();
+				api.startUp();
+			}
+		}, 10);
+		try {
+			post(from("a"), "command:ping:1");
+			assertEquals(3, inbox.messages.size());
+			assertEquals("result:ping", inbox.messages.get(0).getName());
+			assertEquals("event:shutdown", inbox.messages.get(1).getName());
+			assertEquals("event:startup", inbox.messages.get(2).getName());
+		} finally {
+			eventBus.unregister(listener);
+		}
+	}
+
 }
