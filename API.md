@@ -38,7 +38,7 @@ terminal and never generate another protocol error.
 
 ## Commands and replies
 
-Java command declarations use `ASYNC`, `VOID`, and `CLIENT_THREAD` flags, resolved
+Java command declarations use `ASYNC`, `VOID`, `CLIENT_THREAD`, and `RETAIN_INPUTS` flags, resolved
 to final booleans once in the constructor. The no-argument constructor selects a
 synchronous command which returns a result. `VOID` suppresses synchronous success
 replies. `ASYNC` always produces a completion reply while the session remains active,
@@ -63,10 +63,21 @@ implicitly dispatch them to the client thread.
 assignments. `setUnlit` takes `models` and `unlit: Boolean`; false clears that
 sender's unlit assignment. These two kinds of assignment replace one another.
 
-`setFog` takes `depth: Number` (environment fog units; -1 clears), optional
-`color: java.awt.Color`, `groundFog: Number` in [0, 1], and `fade: Number` in
-[0, 60] seconds. It only adds fog in Dynamic fog mode; the deepest contribution
-wins. Omitted fade uses the usual environment transition length.
+`setFog` takes `depth: Number` (environment fog units; -1 clears), plus optional:
+
+- `color: java.awt.Color`: daytime fog tint.
+- `nightColor: java.awt.Color`: the tint at night with the cycle enabled; defaults
+  to the area's night sky. It accompanies `color` and has no effect without it.
+- `groundFog: Number` in [0, 1]: minimum ground fog opacity, default 0.
+- `skyCover: Number` in [0, 1]: sky coverage with the cycle enabled, default 0.
+  This hides stars and celestial bodies even outside Dynamic fog mode.
+- `fade: Number` in [0, 60] seconds: transition duration. Omitted or -1 uses the
+  usual environment transition length.
+
+Fog depth, tint and ground fog apply only in Dynamic fog mode. The deepest
+contribution wins; both colors come from the deepest contribution with a daytime
+color. Maximum ground fog and sky cover are selected independently. Clearing a
+sender's fog also clears its sky cover.
 
 `setLight` takes optional `directional` and `ambient` multipliers in [0, 1], each
 defaulting to 1, and the same optional `fade`. Both multipliers at 1 clear the

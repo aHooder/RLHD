@@ -745,12 +745,15 @@ public class HdApi {
 				break;
 			case setFog: {
 				Number groundFog = argument(data, "groundFog", Number.class, true);
+				Number skyCover = argument(data, "skyCover", Number.class, true);
 				Number fade = argument(data, "fade", Number.class, true);
 				pluginAtmosphere.setFog(
 					sender,
 					argument(data, "depth", Number.class, false).floatValue(),
 					argument(data, "color", Color.class, true),
+					argument(data, "nightColor", Color.class, true),
 					groundFog == null ? 0 : groundFog.floatValue(),
+					skyCover == null ? 0 : skyCover.floatValue(),
 					fade == null ? -1 : fade.floatValue()
 				);
 				break;
