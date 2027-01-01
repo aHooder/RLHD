@@ -484,6 +484,7 @@ public class HdPlugin extends Plugin {
 	private Throwable pluginStopReason;
 	@Getter
 	private boolean isActive;
+	private boolean shutdownPending;
 	private boolean lwjglInitialized;
 	public boolean hasLoggedIn;
 	public boolean justChangedArea;
@@ -557,6 +558,8 @@ public class HdPlugin extends Plugin {
 
 		clientThread.invoke(() -> {
 			try {
+				if (shutdownPending)
+					return false;
 				if (!textureManager.vanillaTexturesAvailable())
 					return false;
 
@@ -795,7 +798,12 @@ public class HdPlugin extends Plugin {
 	protected void shutDown() {
 		clientThread.invoke(() -> {
 			if (!isActive)
-				return;
+				return true;
+			shutdownPending = true;
+			hdApi.shutDown();
+			// Retry on a later client tick rather than blocking callbacks which may need this thread.
+			if (!hdApi.isStopped())
+				return false;
 			isActive = false;
 			FileWatcher.destroy();
 
@@ -837,7 +845,6 @@ public class HdPlugin extends Plugin {
 			environmentManager.shutDown();
 			skyManager.shutDown();
 			fishingSpotReplacer.shutDown();
-			hdApi.shutDown();
 			areaManager.shutDown();
 			gamevalManager.shutDown();
 			gammaCalibrationOverlay.destroy();
@@ -864,6 +871,8 @@ public class HdPlugin extends Plugin {
 			// Force the client to reload the scene to reset any scene modifications & update GPU flags
 			if (client.getGameState() == GameState.LOGGED_IN)
 				client.setGameState(GameState.LOADING);
+			shutdownPending = false;
+			return true;
 		});
 	}
 

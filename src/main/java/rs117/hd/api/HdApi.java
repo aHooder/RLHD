@@ -271,6 +271,11 @@ public class HdApi {
 		return opened;
 	}
 
+	/** True once admitted calls and shutdown notification have finished. */
+	public boolean isStopped() {
+		return session == null;
+	}
+
 	public void shutDown() {
 		Session closing;
 		synchronized (lifecycle) {
