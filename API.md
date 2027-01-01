@@ -13,7 +13,7 @@ identities. Commands and their implementation remain experimental.
 | `target` | Recipient ID, or `*` for broadcast. Omitted means HD. |
 | `id` | Optional nonempty String, Integer, or Long; mandatory for async commands. Replies echo it. |
 | `data` | Optional `Map<String, Object>` containing arguments or results. |
-| `ownership` | Lifetime contract for this envelope’s `data`: `copy` (default), `transfer`, or `borrow`. |
+| `ownership` | Contract when a recipient needs to retain this envelope’s `data`: `copy` (default), `transfer`, or `borrow`. |
 | `retain` | Required with `borrow`: `Function<String, Runnable>` acquiring a lease for the given peer ID and returning its release callback. |
 
 ```java
@@ -101,7 +101,19 @@ No API lock is held while notifying listeners.
 
 The contract describes the **incoming data**, whether this is a command or a
 result. It does not request a particular ownership mode for the eventual reply.
-Access during synchronous delivery needs no copy. To keep data beyond delivery:
+By default every command receives the original data for read-only access during
+its initial execution, including async commands. No copy or retention callback is
+needed, and ownership fields are not inspected on this path.
+
+An async command marked `RETAIN_INPUTS` needs access after `executeAsync` returns
+its future. Only then does HD apply the following ownership contract before calling
+it. Without that flag, the implementation must finish reading inputs before
+returning its future; background work must use independently owned values prepared
+during the initial call. Returning a result which aliases inputs also requires the
+flag. `pingAsync` has it because it echoes the input later. Capability discovery
+exposes this as `retainsInputs`.
+
+To keep data beyond delivery:
 
 - `copy` (default): the recipient must copy it before returning. HD copies async
   input maps, lists and arrays recursively, preserving shared references and cycles.
@@ -126,11 +138,10 @@ acquiring ownership. Callbacks must be thread-safe, nonblocking, and safe after
 plugin shutdown. The sender keeps its own reference until `post` returns, so each
 accepting broadcast recipient can acquire its own lease; a stopped recipient acquires none.
 
-Currently explicit input ownership applies to async commands. Synchronous commands
-use inputs during execution without copying; the existing model commands have
-separate resource registration semantics. Extending those commands to retain new
-mutable data requires a command-specific copy/lifetime implementation, not a generic
-copy of a RuneLite model. Explicit transfer/borrow on sync commands is rejected.
+The existing synchronous model commands have separate resource registration
+semantics. Adding generic retained inputs to a synchronous command needs an explicit
+lifetime endpoint; `RETAIN_INPUTS` currently requires async completion so cleanup
+has a defined owner.
 
 Internal async implementations return `AsyncResult(data, cleanup)`. Cleanup runs
 automatically after dispatch, or without dispatch when a result is stale. If a
@@ -189,7 +200,7 @@ callers should discard queued old requests where that would be inappropriate.
 Outgoing messages use bounded thread-local pools per fixed message name. Nested
 dispatch borrows a different envelope. That envelope also provides the retain
 dispatcher; no result lease, peer map, or release callback is created unless a peer
-requests retention. Default async execution still allocates its input copy,
+requests retention. Async execution with retained inputs and default ownership allocates its input copy,
 future/completion machinery and result as appropriate.
 
 Release callbacks are pooled separately by peer ID, never reassigned to another

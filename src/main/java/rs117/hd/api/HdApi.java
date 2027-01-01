@@ -59,10 +59,11 @@ public class HdApi {
 	private static final int ASYNC = 1;
 	private static final int VOID = 2;
 	private static final int CLIENT_THREAD = 4;
+	private static final int RETAIN_INPUTS = 8;
 
 	public enum Command {
 		ping,
-		pingAsync(ASYNC),
+		pingAsync(ASYNC | RETAIN_INPUTS),
 		capabilities,
 		setObjectId(VOID | CLIENT_THREAD),
 		setUnlit(VOID | CLIENT_THREAD),
@@ -76,6 +77,7 @@ public class HdApi {
 		final boolean isAsync;
 		final boolean expectsResult;
 		final boolean requiresClientThread;
+		final boolean retainsInputs;
 
 		Command() {
 			this(0);
@@ -86,6 +88,9 @@ public class HdApi {
 			// Async commands always acknowledge completion, including void commands.
 			expectsResult = isAsync || (flags & VOID) == 0;
 			requiresClientThread = (flags & CLIENT_THREAD) != 0;
+			retainsInputs = (flags & RETAIN_INPUTS) != 0;
+			if (retainsInputs && !isAsync)
+				throw new IllegalArgumentException("Retained inputs require async completion for cleanup");
 		}
 	}
 
@@ -150,7 +155,8 @@ public class HdApi {
 				Map.of(
 					"async", command.isAsync,
 					"result", command.expectsResult,
-					"clientThread", command.requiresClientThread
+					"clientThread", command.requiresClientThread,
+					"retainsInputs", command.retainsInputs
 				)
 			);
 		}
@@ -532,43 +538,43 @@ public class HdApi {
 		Runnable release = null;
 		boolean reserved = false;
 		try {
-			String inputOwnership = argument(envelope, "ownership", String.class, true);
-			if (inputOwnership == null)
-				inputOwnership = "copy";
-			if (!inputOwnership.equals("copy") && !inputOwnership.equals("transfer") && !inputOwnership.equals("borrow"))
-				throw new IllegalArgumentException("Expected ownership to be copy, transfer or borrow");
-			if (envelope.containsKey("release"))
-				throw new IllegalArgumentException("Use ownership=borrow with a retain function returning a release callback");
-			@SuppressWarnings("unchecked")
-			Function<String, Runnable> retainInputs = argument(envelope, "retain", Function.class, true);
-			if (inputOwnership.equals("borrow") != (retainInputs != null))
-				throw new IllegalArgumentException("ownership=borrow requires retain; other ownership modes must omit it");
-			Object target = envelope.get("target");
-			if (inputOwnership.equals("transfer") && target != null && !SELF.equals(target))
-				throw new IllegalArgumentException("Transferred data requires a single recipient");
 			if (isAsync(command)) {
 				if (!reserveAsync(sender)) {
 					fail(sender, Error.busy, id, command.requestName, "Too many outstanding async requests or retained results");
 					return;
 				}
 				reserved = true;
-				// These fields describe ownership of the incoming command's data, not its result.
-				Map<String, Object> inputs;
-				switch (inputOwnership) {
-					case "copy":
-						inputs = ApiData.copy(data);
-						break;
-					case "transfer":
-						inputs = data;
-						break;
-					case "borrow":
-						release = retainInputs.apply(SELF);
-						if (release == null)
-							throw new IllegalArgumentException("retain must acquire the data and return a release callback");
-						inputs = data;
-						break;
-					default:
-						throw new IllegalStateException("Unhandled ownership: " + inputOwnership);
+				Map<String, Object> inputs = data;
+				if (retainsInputs(command)) {
+					// Only commands retaining incoming data need to acquire ownership before execution.
+					String inputOwnership = argument(envelope, "ownership", String.class, true);
+					if (inputOwnership == null)
+						inputOwnership = "copy";
+					if (!inputOwnership.equals("copy") && !inputOwnership.equals("transfer") && !inputOwnership.equals("borrow"))
+						throw new IllegalArgumentException("Expected ownership to be copy, transfer or borrow");
+					if (envelope.containsKey("release"))
+						throw new IllegalArgumentException("Use ownership=borrow with a retain function returning a release callback");
+					@SuppressWarnings("unchecked")
+					Function<String, Runnable> retainInputs = argument(envelope, "retain", Function.class, true);
+					if (inputOwnership.equals("borrow") != (retainInputs != null))
+						throw new IllegalArgumentException("ownership=borrow requires retain; other ownership modes must omit it");
+					Object target = envelope.get("target");
+					if (inputOwnership.equals("transfer") && target != null && !SELF.equals(target))
+						throw new IllegalArgumentException("Transferred data requires a single recipient");
+					switch (inputOwnership) {
+						case "copy":
+							inputs = ApiData.copy(data);
+							break;
+						case "transfer":
+							break;
+						case "borrow":
+							release = retainInputs.apply(SELF);
+							if (release == null)
+								throw new IllegalArgumentException("retain must acquire the data and return a release callback");
+							break;
+						default:
+							throw new IllegalStateException("Unhandled ownership: " + inputOwnership);
+					}
 				}
 				Runnable completionRelease = release;
 				executeAsync(sender, command, inputs).whenComplete((value, ex) -> {
@@ -601,8 +607,6 @@ public class HdApi {
 				release = null; // Completion now owns the lease, including when it ran inline.
 				reserved = false;
 			} else {
-				if (!inputOwnership.equals("copy"))
-					throw new IllegalArgumentException("Explicit input ownership is currently supported for async commands only");
 				Map<String, Object> value = execute(sender, command, data);
 				complete(sender, command, id, value, null);
 			}
@@ -691,6 +695,11 @@ public class HdApi {
 	 */
 	boolean isAsync(Command command) {
 		return command.isAsync;
+	}
+
+	/** Without this flag, executeAsync must finish reading inputs before returning its future. */
+	boolean retainsInputs(Command command) {
+		return command.retainsInputs;
 	}
 
 	/**

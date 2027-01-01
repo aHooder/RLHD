@@ -42,12 +42,18 @@ public class HdApiTest {
 	public static class TestHdApi extends HdApi {
 		final List<CompletableFuture<HdApi.AsyncResult>> pending = new CopyOnWriteArrayList<>();
 		volatile boolean pingIsAsync;
+		boolean pingRetainsInputs = true;
 		volatile Runnable beforeExecute;
 		final List<Map<String, Object>> asyncInputs = new CopyOnWriteArrayList<>();
 
 		@Override
 		boolean isAsync(Command command) {
 			return command == Command.ping ? pingIsAsync : super.isAsync(command);
+		}
+
+		@Override
+		boolean retainsInputs(Command command) {
+			return command == Command.ping ? pingRetainsInputs : super.retainsInputs(command);
 		}
 
 		@Override
@@ -349,7 +355,7 @@ public class HdApiTest {
 		var reply = inbox.only();
 		assertEquals("result:capabilities:1", messageName(reply));
 		var commands = (Map<?, ?>) payload(reply).get("commands");
-		assertEquals(Map.of("async", false, "result", true, "clientThread", false), commands.get("ping"));
+		assertEquals(Map.of("async", false, "result", true, "clientThread", false, "retainsInputs", false), commands.get("ping"));
 		assertTrue(commands.containsKey("capabilities"));
 		assertEquals(Set.of("startup", "shutdown"), payload(reply).get("events"));
 	}
@@ -1042,6 +1048,21 @@ public class HdApiTest {
 		inbox.messages.clear();
 		api.pending.get(0).complete(new HdApi.AsyncResult(Map.of("value", 42), null));
 		assertTrue(inbox.messages.isEmpty());
+	}
+
+	@Test
+	public void asyncCommandWithoutRetentionReadsInputsDirectly() {
+		api.pingIsAsync = true;
+		api.pingRetainsInputs = false;
+		var data = Map.<String, Object>of("value", new Object());
+		var envelope = new HashMap<>(request(from("a"), "command:ping:1", data).getData());
+		envelope.put("ownership", "borrow");
+		envelope.put("retain", (java.util.function.Function<String, Runnable>) peer -> {
+			throw new AssertionError("Read-only processing must not acquire a lease");
+		});
+		eventBus.post(new PluginMessage(HdApi.NAMESPACE, "command:ping", envelope));
+		assertSame(data, api.asyncInputs.get(0));
+		assertEquals("result:ping:1", messageName(inbox.only()));
 	}
 
 	@Test
