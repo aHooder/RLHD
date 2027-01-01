@@ -1082,6 +1082,19 @@ public class HdApiTest {
 	}
 
 	@Test
+	public void transferToMultiplePeersIsNotExecuted() {
+		api.pingIsAsync = true;
+		for (Object target : new Object[] { List.of("117hd", "b"), new String[] { "117hd", "b" } }) {
+			var envelope = new HashMap<>(request(from("a"), "command:ping:1", Map.of("later", true)).getData());
+			envelope.put("ownership", "transfer");
+			envelope.put("target", target);
+			eventBus.post(new PluginMessage(HdApi.NAMESPACE, "command:ping", envelope));
+			assertTrue(api.pending.isEmpty());
+			assertTrue(api.asyncInputs.isEmpty());
+		}
+	}
+
+	@Test
 	public void asyncOwnershipRejectsUnsafeContractsBeforeScheduling() {
 		api.pingIsAsync = true;
 		var data = Map.<String, Object>of("later", true);

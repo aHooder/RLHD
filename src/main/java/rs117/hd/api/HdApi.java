@@ -543,7 +543,8 @@ public class HdApi {
 			Function<String, Runnable> retainInputs = argument(envelope, "retain", Function.class, true);
 			if (inputOwnership.equals("borrow") != (retainInputs != null))
 				throw new IllegalArgumentException("ownership=borrow requires retain; other ownership modes must omit it");
-			if (inputOwnership.equals("transfer") && BROADCAST.equals(envelope.get("target")))
+			Object target = envelope.get("target");
+			if (inputOwnership.equals("transfer") && target != null && !SELF.equals(target))
 				throw new IllegalArgumentException("Transferred data requires a single recipient");
 			if (isAsync(command)) {
 				if (!reserveAsync(sender)) {

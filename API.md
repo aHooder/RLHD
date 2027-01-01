@@ -109,7 +109,8 @@ Access during synchronous delivery needs no copy. To keep data beyond delivery:
   objects fail with a protocol error rather than silently sharing mutable state.
 - `transfer`: the recipient can use the data directly. The sender relinquishes
   the entire data graph, including its outer map, and must not mutate or reuse it.
-  This requires a single target; broadcasts are rejected. This is not an acceptance
+  This requires a single target; broadcasts and multiple-peer targets must never
+  transfer ownership. HD accepts transfer only with an omitted target or `117hd`. This is not an acceptance
   acknowledgement: a stopped or rejecting recipient may simply discard the data.
   Native resources still require a command-specific disposal contract.
 - `borrow`: the recipient calls `retain.apply(itsPeerId)` during delivery, before
