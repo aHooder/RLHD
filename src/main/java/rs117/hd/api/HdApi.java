@@ -25,7 +25,9 @@ import net.runelite.client.events.PluginMessage;
 import rs117.hd.model.PluginModelRegistry;
 import rs117.hd.scene.PluginAtmosphereRegistry;
 
-/** PluginMessage transport for 117 HD. Protocol, ownership and command contracts are documented in API.md. */
+/**
+ * PluginMessage transport for 117 HD. Protocol, ownership and command contracts are documented in API.md.
+ */
 @Slf4j
 @Singleton
 public class HdApi {
@@ -112,6 +114,7 @@ public class HdApi {
 	private PluginAtmosphereRegistry pluginAtmosphere;
 
 	private final Map<Event, HdSubscriptionChanged> subscriptions = new EnumMap<>(Event.class);
+
 	{
 		for (Event event : Event.values())
 			subscriptions.put(event, new HdSubscriptionChanged(event, ConcurrentHashMap.newKeySet()));
@@ -136,6 +139,7 @@ public class HdApi {
 
 	private static final Map<String, Request> REQUESTS = new HashMap<>();
 	private static final Map<String, Object> CAPABILITIES;
+
 	static {
 		var commands = new HashMap<String, Object>();
 		var events = new HashSet<String>();
@@ -164,7 +168,9 @@ public class HdApi {
 		);
 	}
 
-	/** Internal result ownership; only JDK Function/Runnable interfaces cross the plugin boundary. */
+	/**
+	 * Internal result ownership; only JDK Function/Runnable interfaces cross the plugin boundary.
+	 */
 	@RequiredArgsConstructor
 	static final class AsyncResult {
 		final Map<String, Object> data;
@@ -338,7 +344,9 @@ public class HdApi {
 		return opened;
 	}
 
-	/** True once admitted calls and shutdown notification have finished. */
+	/**
+	 * True once admitted calls and shutdown notification have finished.
+	 */
 	public boolean isStopped() {
 		return session == null;
 	}
@@ -412,7 +420,9 @@ public class HdApi {
 		return !subscriptions.get(event).subscribers.isEmpty();
 	}
 
-	/** Broadcast once if any plugin has expressed interest. */
+	/**
+	 * Broadcast once if any plugin has expressed interest.
+	 */
 	public void sendEvent(Event event, Map<String, Object> data) {
 		Session current = session;
 		if (!enter(current))
@@ -457,8 +467,11 @@ public class HdApi {
 			return;
 		}
 		String sender = (String) senderValue;
-		if (id != null && !(id instanceof Integer) && !(id instanceof Long) &&
-			(!(id instanceof String) || ((String) id).isEmpty())) {
+		if (id != null &&
+			!(id instanceof Integer) &&
+			!(id instanceof Long) &&
+			(!(id instanceof String) || ((String) id).isEmpty())
+		) {
 			fail(sender, Error.protocol, null, name, "Expected id to be a nonempty String, Integer or Long");
 			return;
 		}
@@ -480,23 +493,23 @@ public class HdApi {
 				setSubscribed(sender, (Event) request.operation, request.type == Type.subscribe);
 				break;
 			case event:
-				// Interested managers subscribe to the original PluginMessage; do not duplicate dispatch.
+				// Events from peers are supported, but we do not currently do anything with these.
 				break;
 			case command:
 				Command command = (Command) request.operation;
 				if (!isAsync(command) && command.requiresClientThread && !client.isClientThread()) {
-					fail(sender, Error.protocol, id, name, command + " requires the client thread");
-					assert false : command + " requires the client thread";
+					fail(sender, Error.protocol, id, name, command + " must be called on the client thread");
+					assert false : command + " must be called on the client thread";
 					return;
 				}
 				if (isAsync(command) && id == null) {
-					fail(sender, Error.protocol, null, name, "Asynchronous commands require an id");
+					fail(sender, Error.protocol, null, name, "Asynchronous commands require an id to associate with the response");
 					return;
 				}
 				run(requestSession, sender, command, id, data, envelope);
 				break;
 			default:
-				throw new IllegalStateException("Unexpected request type: " + request.type);
+				throw new IllegalStateException("Unsupported request type: " + request.type);
 		}
 	}
 
@@ -507,8 +520,14 @@ public class HdApi {
 			eventBus.post(change);
 	}
 
-	private void run(Session requestSession, String sender, Command command, @Nullable Object id,
-		Map<String, Object> data, Map<String, Object> envelope) {
+	private void run(
+		Session session,
+		String sender,
+		Command command,
+		@Nullable Object id,
+		Map<String, Object> data,
+		Map<String, Object> envelope
+	) {
 		Runnable release = null;
 		boolean reserved = false;
 		try {
@@ -529,14 +548,16 @@ public class HdApi {
 				// Only the map is copied. A lease protects mutable values until reply dispatch has finished.
 				Runnable completionRelease = release;
 				executeAsync(sender, command, new HashMap<>(data)).whenComplete((value, ex) -> {
-					boolean admitted = enter(requestSession);
+					boolean admitted = enter(session);
 					boolean delivered = false;
 					try {
 						if (admitted) {
 							if (ex == null) {
 								delivered = true; // send owns cleanup even if a listener throws.
-								send(sender, command.resultName, id, value == null ? Map.of() : value.data,
-									command, value, completionRelease);
+								send(
+									sender, command.resultName, id, value == null ? Map.of() : value.data,
+									command, value, completionRelease
+								);
 							} else {
 								complete(sender, command, id, null, ex);
 							}
@@ -549,7 +570,7 @@ public class HdApi {
 								cleanupResult(sender, command, id, value, completionRelease);
 						} finally {
 							if (admitted)
-								leave(requestSession);
+								leave(session);
 						}
 					}
 				});
@@ -720,8 +741,10 @@ public class HdApi {
 		send(target, name, id, data, null, null, null);
 	}
 
-	private void send(String target, String name, @Nullable Object id, Map<String, Object> data,
-		@Nullable Command command, @Nullable AsyncResult result, @Nullable Runnable inputRelease) {
+	private void send(
+		String target, String name, @Nullable Object id, Map<String, Object> data,
+		@Nullable Command command, @Nullable AsyncResult result, @Nullable Runnable inputRelease
+	) {
 		var pools = outbound.get();
 		var pool = pools.get(name);
 		if (pool == null) {
