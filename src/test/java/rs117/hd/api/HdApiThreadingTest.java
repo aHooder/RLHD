@@ -231,7 +231,7 @@ public class HdApiThreadingTest {
 				if (i % 10 == 0) {
 					future.completeExceptionally(new IllegalStateException("failed " + i));
 				} else {
-					future.complete(Map.of("value", i));
+					future.complete(new HdApi.AsyncResult(Map.of("value", i), null));
 				}
 			}
 		});
@@ -264,12 +264,12 @@ public class HdApiThreadingTest {
 				} else {
 					// Complete whatever has been posted so far
 					for (var future : api.pending)
-						future.complete(Map.of());
+						future.complete(new HdApi.AsyncResult(Map.of(), null));
 				}
 			}
 		});
 		for (var future : api.pending)
-			future.complete(Map.of());
+			future.complete(new HdApi.AsyncResult(Map.of(), null));
 
 		int posted = (THREADS + 1) / 2 * perThread;
 		assertEquals(posted, api.pending.size());

@@ -41,7 +41,7 @@ public class HdApiTest {
 	 * completes it, and pingIsAsync makes ping count as asynchronous.
 	 */
 	public static class TestHdApi extends HdApi {
-		final List<CompletableFuture<Map<String, Object>>> pending = new CopyOnWriteArrayList<>();
+		final List<CompletableFuture<HdApi.AsyncResult>> pending = new CopyOnWriteArrayList<>();
 		volatile boolean pingIsAsync;
 		volatile Runnable beforeExecute;
 		final List<Map<String, Object>> asyncInputs = new CopyOnWriteArrayList<>();
@@ -62,16 +62,16 @@ public class HdApiTest {
 		}
 
 		@Override
-		CompletableFuture<Map<String, Object>> executeAsync(String sender, Command command, Map<String, Object> data) {
+		CompletableFuture<HdApi.AsyncResult> executeAsync(String sender, Command command, Map<String, Object> data) {
 			if (command == Command.pingAsync)
 				return super.executeAsync(sender, command, data);
 			asyncInputs.add(data);
 			if (command == Command.ping && data.containsKey("later")) {
-				var future = new CompletableFuture<Map<String, Object>>();
+				var future = new CompletableFuture<HdApi.AsyncResult>();
 				pending.add(future);
 				return future;
 			}
-			return CompletableFuture.completedFuture(execute(sender, command, data));
+			return CompletableFuture.completedFuture(new HdApi.AsyncResult(execute(sender, command, data), null));
 		}
 	}
 
@@ -273,7 +273,7 @@ public class HdApiTest {
 
 		post(from("a"), "command:ping:1", Map.of("later", true));
 		assertTrue(inbox.messages.isEmpty());
-		api.pending.get(0).complete(Map.of());
+		api.pending.get(0).complete(new HdApi.AsyncResult(Map.of(), null));
 		assertEquals("result:ping:1", messageName(inbox.only()));
 	}
 
@@ -283,7 +283,7 @@ public class HdApiTest {
 		assertTrue(inbox.messages.isEmpty());
 		assertEquals(1, api.pending.size());
 
-		api.pending.get(0).complete(Map.of("value", 42));
+		api.pending.get(0).complete(new HdApi.AsyncResult(Map.of("value", 42), null));
 		var reply = inbox.only();
 		assertEquals(to("a"), route(reply));
 		assertEquals("result:ping:1", messageName(reply));
@@ -294,8 +294,8 @@ public class HdApiTest {
 	public void asynchronousCommandsAreAnsweredSeparately() {
 		post(from("a"), "command:ping:1", Map.of("later", true));
 		post(from("b"), "command:ping:2", Map.of("later", true));
-		api.pending.get(1).complete(Map.of());
-		api.pending.get(0).complete(Map.of());
+		api.pending.get(1).complete(new HdApi.AsyncResult(Map.of(), null));
+		api.pending.get(0).complete(new HdApi.AsyncResult(Map.of(), null));
 		assertEquals(2, inbox.messages.size());
 		assertEquals(to("b"), route(inbox.messages.get(0)));
 		assertEquals("result:ping:2", messageName(inbox.messages.get(0)));
@@ -306,7 +306,7 @@ public class HdApiTest {
 	@Test
 	public void asynchronousCommandCompletedOnAnotherThreadIsAnswered() throws InterruptedException {
 		post(from("a"), "command:ping:1", Map.of("later", true));
-		var thread = new Thread(() -> api.pending.get(0).complete(Map.of()));
+		var thread = new Thread(() -> api.pending.get(0).complete(new HdApi.AsyncResult(Map.of(), null)));
 		thread.start();
 		thread.join();
 		assertEquals("result:ping:1", messageName(inbox.only()));
@@ -1046,7 +1046,7 @@ public class HdApiTest {
 		api.shutDown();
 		api.startUp();
 		inbox.messages.clear();
-		api.pending.get(0).complete(Map.of("value", 42));
+		api.pending.get(0).complete(new HdApi.AsyncResult(Map.of("value", 42), null));
 		assertTrue(inbox.messages.isEmpty());
 	}
 
@@ -1215,6 +1215,46 @@ public class HdApiTest {
 		} finally {
 			when(client.isClientThread()).thenReturn(true);
 		}
+	}
+
+	@Test
+	public void asyncResultsAreReleasedUnlessExplicitlyRetained() {
+		api.pingIsAsync = true;
+		var cleaned = new java.util.concurrent.atomic.AtomicInteger();
+		post(from("a"), "command:ping:1", Map.of("later", true));
+		api.pending.get(0).complete(new HdApi.AsyncResult(Map.of(), cleaned::incrementAndGet));
+		assertEquals(1, cleaned.get());
+
+		var release = new java.util.concurrent.atomic.AtomicReference<Runnable>();
+		var listener = eventBus.register(PluginMessage.class, message -> {
+			if (message.getName().equals("result:ping")) {
+				@SuppressWarnings("unchecked")
+				var retain = (java.util.function.Supplier<Runnable>) message.getData().get("retain");
+				release.set(retain.get());
+			}
+		}, 10);
+		try {
+			post(from("a"), "command:ping:2", Map.of("later", true));
+			api.pending.get(1).complete(new HdApi.AsyncResult(Map.of(), cleaned::incrementAndGet));
+			assertEquals(1, cleaned.get());
+			release.get().run();
+			release.get().run();
+			assertEquals(2, cleaned.get());
+		} finally {
+			eventBus.unregister(listener);
+		}
+	}
+
+	@Test
+	public void undeliveredAsyncResultsAreCleanedUp() {
+		post(from("a"), "command:ping:old", Map.of("later", true));
+		api.shutDown();
+		api.startUp();
+		inbox.messages.clear();
+		var cleaned = new java.util.concurrent.atomic.AtomicInteger();
+		api.pending.get(0).complete(new HdApi.AsyncResult(Map.of(), cleaned::incrementAndGet));
+		assertEquals(1, cleaned.get());
+		assertTrue(inbox.messages.isEmpty());
 	}
 
 }

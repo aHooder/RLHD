@@ -12,6 +12,9 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 import javax.annotation.Nullable;
 import javax.inject.Inject;
 import javax.inject.Singleton;
@@ -49,6 +52,11 @@ import rs117.hd.scene.PluginAtmosphereRegistry;
  * exactly once after the last access, including reply dispatch, failure, and completion after shutdown. Retain must
  * either succeed or throw without acquiring ownership. Release must be thread-safe and may run on any completing
  * thread, including the posting thread. Both callbacks must be nonblocking. No callback runs under an API lock.
+ * Async result envelopes provide a retain Supplier<Runnable>. Call get() during delivery to retain the result;
+ * keep and invoke the returned idempotent Runnable when finished. Otherwise results are released automatically
+ * after post returns, or without delivery if stale. Input leases also stay alive while an echoed result is retained.
+ * Never retain the pooled envelope itself. Retention callbacks must not be called after delivery without an
+ * existing lease. Scene invalidation can invalidate contents logically, but cannot safely recycle borrowed memory.
  * The caller keeps its own reference until post returns. Each receiving peer acquires its own reference, so this
  * also works for broadcasts and when HD is stopped (no acquisition). The owner can recycle data at reference count
  * zero; it must not mutate data while any borrower holds a reference. Async calls without callbacks require
@@ -230,6 +238,46 @@ public class HdApi {
 		CAPABILITIES = Map.of("commands", Map.copyOf(commands), "events", Set.copyOf(events));
 	}
 
+	/** Internal result ownership; only JDK Supplier/Runnable interfaces cross the plugin boundary. */
+	@RequiredArgsConstructor
+	static final class AsyncResult {
+		final Map<String, Object> data;
+		@Nullable
+		final Runnable cleanup;
+	}
+
+	private static final class ResultLease implements Supplier<Runnable> {
+		private final AtomicInteger references = new AtomicInteger(1);
+		private Runnable cleanup;
+
+		ResultLease(Runnable cleanup) {
+			this.cleanup = cleanup;
+		}
+
+		@Override
+		public Runnable get() {
+			int count;
+			do {
+				count = references.get();
+				if (count == 0)
+					throw new IllegalStateException("Result has already been released");
+			} while (!references.compareAndSet(count, count + 1));
+			AtomicBoolean released = new AtomicBoolean();
+			return () -> {
+				if (released.compareAndSet(false, true))
+					release();
+			};
+		}
+
+		void release() {
+			if (references.decrementAndGet() == 0) {
+				Runnable action = cleanup;
+				cleanup = null; // A retained release callback must not retain the result after releasing it.
+				action.run();
+			}
+		}
+	}
+
 	private static final class Outbound {
 		final Map<String, Object> envelope = new HashMap<>();
 		final PluginMessage message;
@@ -239,6 +287,7 @@ public class HdApi {
 			envelope.put("target", null);
 			envelope.put("id", null);
 			envelope.put("data", null);
+			envelope.put("retain", null);
 			message = new PluginMessage(NAMESPACE, name, Collections.unmodifiableMap(envelope));
 		}
 	}
@@ -484,10 +533,24 @@ public class HdApi {
 				// Only the map is copied. A lease protects mutable values until reply dispatch has finished.
 				Runnable completionRelease = release;
 				executeAsync(sender, command, new HashMap<>(data)).whenComplete((value, ex) -> {
+					ResultLease lease = new ResultLease(() -> {
+						try {
+							if (value != null && value.cleanup != null)
+								value.cleanup.run();
+						} catch (Exception failure) {
+							log.warn("Unable to release API result for {} from {} (id={})", command, sender, id, failure);
+						} finally {
+							releaseInputs(sender, command, id, completionRelease);
+						}
+					});
 					try {
 						if (enter(requestSession)) {
 							try {
-								complete(sender, command, id, value, ex);
+								if (ex == null) {
+									send(sender, command.resultName, id, value == null ? Map.of() : value.data, lease);
+								} else {
+									complete(sender, command, id, null, ex);
+								}
 							} finally {
 								leave(requestSession);
 							}
@@ -495,7 +558,7 @@ public class HdApi {
 					} catch (Exception failure) {
 						log.warn("Unable to deliver API completion for {} from {} (id={})", command, sender, id, failure);
 					} finally {
-						releaseInputs(sender, command, id, completionRelease);
+						lease.release();
 					}
 				});
 				release = null; // Completion now owns the lease, including when it ran inline.
@@ -536,9 +599,9 @@ public class HdApi {
 		}
 	}
 
-	CompletableFuture<Map<String, Object>> executeAsync(String sender, Command command, Map<String, Object> data) {
+	CompletableFuture<AsyncResult> executeAsync(String sender, Command command, Map<String, Object> data) {
 		if (command == Command.pingAsync)
-			return CompletableFuture.supplyAsync(() -> data, executor);
+			return CompletableFuture.supplyAsync(() -> new AsyncResult(data, null), executor);
 		throw new UnsupportedOperationException("No asynchronous implementation for " + command);
 	}
 
@@ -618,6 +681,11 @@ public class HdApi {
 	}
 
 	private void send(String target, String name, @Nullable Object id, Map<String, Object> data) {
+		send(target, name, id, data, null);
+	}
+
+	private void send(String target, String name, @Nullable Object id, Map<String, Object> data,
+		@Nullable Supplier<Runnable> retain) {
 		var pools = outbound.get();
 		var pool = pools.get(name);
 		if (pool == null) {
@@ -630,6 +698,7 @@ public class HdApi {
 		message.envelope.put("target", target);
 		message.envelope.put("id", id);
 		message.envelope.put("data", data);
+		message.envelope.put("retain", retain);
 		try {
 			eventBus.post(message.message);
 		} finally {
@@ -637,6 +706,7 @@ public class HdApi {
 			message.envelope.put("target", null);
 			message.envelope.put("id", null);
 			message.envelope.put("data", null);
+			message.envelope.put("retain", null);
 			if (pool.size() < 4)
 				pool.addFirst(message);
 		}
