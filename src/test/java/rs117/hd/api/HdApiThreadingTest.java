@@ -348,35 +348,6 @@ public class HdApiThreadingTest {
 	}
 
 	@Test
-	public void resetOnlyAffectsItsSenderWhileOthersAreBusy() throws Exception {
-		Model[] kept = new Model[100];
-		for (int i = 0; i < kept.length; i++)
-			kept[i] = plainModel();
-		post("keeper", "command:setObjectId", Map.of("models", kept, "objectId", 7));
-		post("keeper", "command:setFog", Map.of("depth", 7));
-
-		runConcurrently(thread -> {
-			String sender = "p" + thread;
-			for (int i = 0; i < 200; i++) {
-				Model own = plainModel();
-				post(sender, "command:setObjectId", Map.of("models", new Model[] { own }, "objectId", thread));
-				post(sender, "subscribe:startup", Map.of());
-				post(sender, "command:setFog", Map.of("depth", 100 + thread));
-				post(sender, "command:setLight", Map.of("ambient", 0));
-				post(sender, "command:reset", Map.of());
-				assertEquals(-1, registry.getObjectId(own));
-			}
-		});
-
-		for (Model model : kept)
-			assertEquals(7, registry.getObjectId(model));
-		assertEquals(7, withFog().fogDepth, 0);
-		assertEquals(1, withFog().pluginAmbientScale, 0);
-		assertFalse(api.hasSubscriberFor(HdApi.Event.startup));
-		assertTrue(inbox.messages.isEmpty());
-	}
-
-	@Test
 	public void restartingWhileMessagesArriveCausesNoErrors() throws Exception {
 		var sending = new AtomicBoolean(true);
 		runConcurrently(thread -> {
@@ -396,7 +367,6 @@ public class HdApiThreadingTest {
 				post(sender, "command:setFog", Map.of("depth", 30));
 				post(sender, "command:setLight", Map.of("directional", 0.5));
 				post(sender, "command:ping:" + i++, Map.of());
-				post(sender, "command:reset", Map.of());
 			}
 		});
 

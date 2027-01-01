@@ -68,7 +68,7 @@ import rs117.hd.scene.PluginAtmosphereRegistry;
  * Startup and shutdown events are broadcast unconditionally. Other sendEvent calls broadcast once if anyone is
  * subscribed. Subscriptions indicate demand, not exclusive delivery: recipients must filter broadcast events.
  * Subscribe/unsubscribe are idempotent. Subscriptions and resource handles are session-scoped: resubscribe and
- * recreate resources after startup. Reset removes the sender's subscriptions and settings.
+ * recreate resources after startup.
  * Internal HdEvent payloads follow the same borrowed lifetime as PluginMessage payloads.
  * <p>
  * Commands:
@@ -91,9 +91,7 @@ import rs117.hd.scene.PluginAtmosphereRegistry;
  *   light and the ambient light, 1 (the default) leaving it unchanged; both at 1 clears the sender's dimming. Applies
  *   with or without the day-night cycle, after night adaptation, and fades like setFog, over the optional "fade".
  *   When several plugins dim the light, the darkest wins. Synchronous, no result.
- * - reset: clears everything the sender has set up: its subscriptions, the models it assigned object IDs or made unlit, its fog and
- *   its dimming.
- *   Synchronous, no result.
+
  */
 @Slf4j
 @Singleton
@@ -127,7 +125,6 @@ public class HdApi {
 		setUnlit(false, false),
 		setFog(false, false),
 		setLight(false, false),
-		reset(false, false),
 		;
 
 		final String requestName = "command:" + name();
@@ -534,12 +531,6 @@ public class HdApi {
 				);
 				break;
 			}
-			case reset:
-				for (Event event : Event.values())
-					setSubscribed(sender, event, false);
-				pluginModels.clear(sender);
-				pluginAtmosphere.clear(sender);
-				break;
 			default:
 				throw new UnsupportedOperationException("No synchronous implementation for " + command);
 		}

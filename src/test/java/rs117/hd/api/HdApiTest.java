@@ -238,7 +238,6 @@ public class HdApiTest {
 	@Test
 	public void commandsWithoutResultAreOnlyAnsweredOnFailure() {
 		post(from("a"), "command:setObjectId:1", Map.of("models", new Model[0], "objectId", 1));
-		post(from("a"), "command:reset:2");
 		assertTrue(inbox.messages.isEmpty());
 	}
 
@@ -523,7 +522,7 @@ public class HdApiTest {
 		post(from("a"), "command:setUnlit", Map.of("models", new Model[] { a }, "unlit", false));
 		assertFalse(registry.isUnlit(a));
 		assertTrue(registry.isUnlit(b));
-		post(from("a"), "command:reset");
+		post(from("a"), "command:setUnlit", Map.of("models", new Model[] { b }, "unlit", false));
 		assertFalse(registry.isUnlit(b));
 	}
 
@@ -660,7 +659,7 @@ public class HdApiTest {
 		assertArrayEquals(ColorUtils.rgb(Color.BLUE), withFog(area(0, 0)).getPluginFogColor(), 0);
 
 		post(from("a"), "command:setFog", Map.of("depth", -1));
-		post(from("b"), "command:reset");
+		post(from("b"), "command:setFog", Map.of("depth", -1));
 		fogged = withFog(area(0, 0));
 		assertEquals(30, fogged.fogDepth, 0);
 		assertEquals(0, fogged.groundFogOpacity, 0);
@@ -698,9 +697,9 @@ public class HdApiTest {
 		post(from("a"), "command:setFog", Map.of("depth", 30));
 		assertEquals(changes + 1, fogRegistry.getChanges());
 		post(from("b"), "command:setFog", Map.of("depth", -1));
-		post(from("b"), "command:reset");
+		post(from("b"), "command:setFog", Map.of("depth", -1));
 		assertEquals("Clearing fog which isn't there changes nothing", changes + 1, fogRegistry.getChanges());
-		post(from("a"), "command:reset");
+		post(from("a"), "command:setFog", Map.of("depth", -1));
 		assertEquals(changes + 2, fogRegistry.getChanges());
 	}
 
@@ -714,7 +713,7 @@ public class HdApiTest {
 		assertEquals(2.5f, fogRegistry.getFade(), 0);
 		post(from("a"), "command:setFog", Map.of("depth", 30, "fade", 0));
 		assertEquals(0, fogRegistry.getFade(), 0);
-		post(from("a"), "command:reset");
+		post(from("a"), "command:setFog", Map.of("depth", -1));
 		assertEquals(-1, fogRegistry.getFade(), 0);
 
 		// Clearing fog which isn't there changes nothing, so asks for no fade either
@@ -760,7 +759,7 @@ public class HdApiTest {
 		assertEquals(.5f, to.pluginAmbientScale, 1e-6f);
 		assertEquals(10, to.fogDepth, 0);
 
-		post(from("a"), "command:reset");
+		post(from("a"), "command:setLight", Map.of());
 		Environment dimmed = withFog(area(0, 0));
 		assertEquals(.6f, dimmed.pluginDirectionalScale, 1e-6f);
 		assertEquals(.5f, dimmed.pluginAmbientScale, 1e-6f);
@@ -854,29 +853,6 @@ public class HdApiTest {
 			assertTrue(((String) payload(reply).get("message")).startsWith("setFog: "));
 		}
 		assertEquals(0, withFog(area(0, 0)).fogDepth, 0);
-	}
-
-	@Test
-	public void resetClearsOnlyTheSendersState() {
-		Model a = model();
-		Model b = model();
-		post(from("a"), "subscribe:startup");
-		post(from("b"), "subscribe:shutdown");
-		post(from("a"), "command:setObjectId", Map.of("models", new Model[] { a }, "objectId", 1));
-		post(from("b"), "command:setObjectId", Map.of("models", new Model[] { b }, "objectId", 2));
-		post(from("a"), "command:setFog", Map.of("depth", 40));
-		post(from("b"), "command:setFog", Map.of("depth", 20));
-		post(from("a"), "command:setLight", Map.of("ambient", 0.2));
-		post(from("b"), "command:setLight", Map.of("ambient", 0.6));
-
-		post(from("a"), "command:reset");
-		assertTrue(inbox.messages.isEmpty());
-		assertFalse(api.hasSubscriberFor(HdApi.Event.startup));
-		assertTrue(api.hasSubscriberFor(HdApi.Event.shutdown));
-		assertEquals(-1, registry.getObjectId(a));
-		assertEquals(2, registry.getObjectId(b));
-		assertEquals(20, withFog(area(0, 0)).fogDepth, 0);
-		assertEquals(.6f, withFog(area(0, 0)).pluginAmbientScale, 1e-6f);
 	}
 
 	@Test
@@ -1129,6 +1105,12 @@ public class HdApiTest {
 		} finally {
 			eventBus.unregister(listener);
 		}
+	}
+
+	@Test
+	public void resetIsNotSupported() {
+		post(from("a"), "command:reset:1");
+		assertEquals("error:protocol:1", messageName(inbox.only()));
 	}
 
 }
