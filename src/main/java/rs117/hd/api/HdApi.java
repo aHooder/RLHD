@@ -12,7 +12,6 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import javax.annotation.Nullable;
 import javax.inject.Inject;
@@ -173,57 +172,88 @@ public class HdApi {
 		final Runnable cleanup;
 	}
 
-	private static final class ResultLease implements Function<String, Runnable> {
-		private Map<String, Runnable> peers;
-		private int references = 1;
-		private boolean delivering = true;
-		private Runnable cleanup;
+	private final Object retentionLock = new Object();
+	// Bound idle storage as well as outstanding requests. Callbacks never change peer identity.
+	private final Map<String, ArrayDeque<Release>> releasePools = new HashMap<>();
 
-		ResultLease(Runnable cleanup) {
-			this.cleanup = cleanup;
+	private final class ResultLease {
+		final Map<String, Release> peers = new HashMap<>();
+		final String sender;
+		final Command command;
+		Object id;
+		AsyncResult result;
+		Runnable inputRelease;
+		int remaining;
+		boolean delivering = true;
+
+		ResultLease(Outbound message) {
+			sender = message.sender;
+			command = message.command;
+			id = message.id;
+			result = message.result;
+			inputRelease = message.inputRelease;
 		}
 
-		@Override
-		public synchronized Runnable apply(String peer) {
-			if (!delivering)
-				throw new IllegalStateException("Retain the result during its delivery");
-			if (peer == null || peer.isEmpty() || BROADCAST.equals(peer))
-				throw new IllegalArgumentException("Expected a nonempty peer ID other than '*'");
-			if (peers == null)
-				peers = new HashMap<>();
-			return peers.computeIfAbsent(peer, id -> {
-				references++;
-				AtomicBoolean released = new AtomicBoolean();
-				return () -> {
-					if (released.compareAndSet(false, true))
-						release();
-				};
-			});
-		}
-
-		void finishDelivery() {
-			synchronized (this) {
-				delivering = false;
-				peers = null;
+		void cleanup() {
+			try {
+				cleanupResult(sender, command, id, result, inputRelease);
+			} finally {
+				id = null;
+				result = null;
+				inputRelease = null;
 			}
-			release();
-		}
-
-		private void release() {
-			Runnable action;
-			synchronized (this) {
-				if (--references != 0)
-					return;
-				action = cleanup;
-				cleanup = null;
-			}
-			action.run();
 		}
 	}
 
-	private static final class Outbound {
+	private final class Release implements Runnable {
+		final String peer;
+		ResultLease lease; // Guarded by retentionLock; null after release, until reused for this peer.
+
+		Release(String peer) {
+			this.peer = peer;
+		}
+
+		@Override
+		public void run() {
+			ResultLease released;
+			boolean cleanup;
+			synchronized (retentionLock) {
+				released = lease;
+				if (released == null)
+					return;
+				lease = null;
+				cleanup = --released.remaining == 0 && !released.delivering;
+				if (!released.delivering)
+					recycleRelease(this);
+			}
+			if (cleanup)
+				released.cleanup();
+		}
+	}
+
+	// Called under retentionLock. Released callbacks remain associated with their original peer forever.
+	private void recycleRelease(Release release) {
+		ArrayDeque<Release> pool = releasePools.get(release.peer);
+		if (pool == null) {
+			if (releasePools.size() >= MAX_ASYNC_REQUESTS_PER_SENDER)
+				return;
+			pool = new ArrayDeque<>();
+			releasePools.put(release.peer, pool);
+		}
+		if (pool.size() < 4)
+			pool.addFirst(release);
+	}
+
+	private final class Outbound implements Function<String, Runnable> {
 		final Map<String, Object> envelope = new HashMap<>();
 		final PluginMessage message;
+		Thread deliveringThread;
+		String sender;
+		Command command;
+		Object id;
+		AsyncResult result;
+		Runnable inputRelease;
+		ResultLease lease;
 
 		Outbound(String name) {
 			envelope.put("sender", SELF);
@@ -232,6 +262,50 @@ public class HdApi {
 			envelope.put("data", null);
 			envelope.put("retain", null);
 			message = new PluginMessage(NAMESPACE, name, Collections.unmodifiableMap(envelope));
+		}
+
+		@Override
+		public Runnable apply(String peer) {
+			if (Thread.currentThread() != deliveringThread || command == null)
+				throw new IllegalStateException("Retain the result synchronously during its delivery");
+			if (peer == null || peer.isEmpty() || BROADCAST.equals(peer))
+				throw new IllegalArgumentException("Expected a nonempty peer ID other than '*'");
+			synchronized (retentionLock) {
+				if (lease == null)
+					lease = new ResultLease(this);
+				Release release = lease.peers.get(peer);
+				if (release == null) {
+					ArrayDeque<Release> pool = releasePools.get(peer);
+					release = pool == null ? null : pool.pollFirst();
+					if (release == null)
+						release = new Release(peer);
+					release.lease = lease;
+					lease.peers.put(peer, release);
+					lease.remaining++;
+				}
+				return release;
+			}
+		}
+
+		void finishDelivery() {
+			deliveringThread = null;
+			if (lease == null) {
+				cleanupResult(sender, command, id, result, inputRelease);
+				return;
+			}
+			boolean cleanup;
+			synchronized (retentionLock) {
+				lease.delivering = false;
+				// Do not reuse an early-released callback until all listeners finish this delivery.
+				for (Release release : lease.peers.values()) {
+					if (release.lease == null)
+						recycleRelease(release);
+				}
+				lease.peers.clear();
+				cleanup = lease.remaining == 0;
+			}
+			if (cleanup)
+				lease.cleanup();
 		}
 	}
 
@@ -455,25 +529,14 @@ public class HdApi {
 				// Only the map is copied. A lease protects mutable values until reply dispatch has finished.
 				Runnable completionRelease = release;
 				executeAsync(sender, command, new HashMap<>(data)).whenComplete((value, ex) -> {
-					ResultLease lease = new ResultLease(() -> {
-						try {
-							if (value != null && value.cleanup != null)
-								value.cleanup.run();
-						} catch (Exception failure) {
-							log.warn("Unable to release API result for {} from {} (id={})", command, sender, id, failure);
-						} finally {
-							try {
-								releaseInputs(sender, command, id, completionRelease);
-							} finally {
-								finishAsync(sender);
-							}
-						}
-					});
 					boolean admitted = enter(requestSession);
+					boolean delivered = false;
 					try {
 						if (admitted) {
 							if (ex == null) {
-								send(sender, command.resultName, id, value == null ? Map.of() : value.data, lease);
+								delivered = true; // send owns cleanup even if a listener throws.
+								send(sender, command.resultName, id, value == null ? Map.of() : value.data,
+									command, value, completionRelease);
 							} else {
 								complete(sender, command, id, null, ex);
 							}
@@ -482,7 +545,8 @@ public class HdApi {
 						log.warn("Unable to deliver API completion for {} from {} (id={})", command, sender, id, failure);
 					} finally {
 						try {
-							lease.finishDelivery();
+							if (!delivered)
+								cleanupResult(sender, command, id, value, completionRelease);
 						} finally {
 							if (admitted)
 								leave(requestSession);
@@ -506,6 +570,21 @@ public class HdApi {
 			} finally {
 				if (reserved)
 					finishAsync(sender);
+			}
+		}
+	}
+
+	private void cleanupResult(String sender, Command command, Object id, AsyncResult result, Runnable inputRelease) {
+		try {
+			if (result != null && result.cleanup != null)
+				result.cleanup.run();
+		} catch (Exception failure) {
+			log.warn("Unable to release API result for {} from {} (id={})", command, sender, id, failure);
+		} finally {
+			try {
+				releaseInputs(sender, command, id, inputRelease);
+			} finally {
+				finishAsync(sender);
 			}
 		}
 	}
@@ -638,11 +717,11 @@ public class HdApi {
 	}
 
 	private void send(String target, String name, @Nullable Object id, Map<String, Object> data) {
-		send(target, name, id, data, null);
+		send(target, name, id, data, null, null, null);
 	}
 
 	private void send(String target, String name, @Nullable Object id, Map<String, Object> data,
-		@Nullable Function<String, Runnable> retain) {
+		@Nullable Command command, @Nullable AsyncResult result, @Nullable Runnable inputRelease) {
 		var pools = outbound.get();
 		var pool = pools.get(name);
 		if (pool == null) {
@@ -655,17 +734,35 @@ public class HdApi {
 		message.envelope.put("target", target);
 		message.envelope.put("id", id);
 		message.envelope.put("data", data);
-		message.envelope.put("retain", retain);
+		message.envelope.put("retain", command == null ? null : message);
+		message.sender = target;
+		message.command = command;
+		message.id = id;
+		message.result = result;
+		message.inputRelease = inputRelease;
+		message.deliveringThread = Thread.currentThread();
 		try {
 			eventBus.post(message.message);
 		} finally {
-			// Do not retain another plugin's objects in the thread-local pool.
-			message.envelope.put("target", null);
-			message.envelope.put("id", null);
-			message.envelope.put("data", null);
-			message.envelope.put("retain", null);
-			if (pool.size() < 4)
-				pool.addFirst(message);
+			try {
+				if (command != null)
+					message.finishDelivery();
+			} finally {
+				// Do not retain another plugin's objects in the thread-local pool.
+				message.envelope.put("target", null);
+				message.envelope.put("id", null);
+				message.envelope.put("data", null);
+				message.envelope.put("retain", null);
+				message.deliveringThread = null;
+				message.sender = null;
+				message.command = null;
+				message.id = null;
+				message.result = null;
+				message.inputRelease = null;
+				message.lease = null;
+				if (pool.size() < 4)
+					pool.addFirst(message);
+			}
 		}
 	}
 }

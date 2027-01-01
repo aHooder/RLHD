@@ -125,10 +125,12 @@ release.run();
 ```
 
 Each result allows one lease per peer ID. Repeated retain calls for that peer
-return the same release callback; repeated release calls are harmless and cannot
-release another peer's lease. A peer must coordinate its own consumers before
-releasing. Retention ends when dispatch returns: saved retain functions cannot
-acquire new leases later. These IDs are still trusted labels, not authentication.
+return the same release callback. After release, discard the callback: it may be reused
+for a newer result belonging to the **same peer ID**. Calling an old callback again
+may therefore release that peer's newer lease. It can never release another peer's
+lease. Multiple outstanding results for one peer have distinct callbacks. A peer must coordinate its own consumers before
+releasing. Call retain synchronously on the delivery thread. The retain function is itself
+borrowed and reused with the outgoing message: do not save or invoke it later. These IDs are still trusted labels, not authentication.
 
 An echoed input stays retained until all result leases are released. Cleanup runs
 outside locks, on whichever thread performs the final release. Do not retain raw
@@ -165,9 +167,16 @@ callers should discard queued old requests where that would be inappropriate.
 ## Implementation and pooling
 
 Outgoing messages use bounded thread-local pools per fixed message name. Nested
-dispatch borrows a different envelope. Result leases and release callbacks must
-not be recycled: a peer can retain an old callback and call it again much later.
-Reusing that object's identity could release unrelated new data.
+dispatch borrows a different envelope. That envelope also provides the retain
+dispatcher; no result lease, peer map, or release callback is created unless a peer
+requests retention. Ordinary async execution still allocates its argument snapshot,
+future/completion machinery and result as appropriate.
+
+Release callbacks are pooled separately by peer ID, never reassigned to another
+peer. A callback is reusable only after it has been released and its original
+delivery has finished. Idle storage is bounded to four callbacks per cached peer,
+with at most 64 cached peer IDs. Outstanding callbacks remain valid across shutdown
+until released. Result lease state is not pooled.
 
 The existing ConcurrentPool adds shared locking and renderer-shutdown coupling;
 it offers no clear advantage over these bounded pools. Expensive payload buffers

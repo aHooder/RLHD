@@ -1342,4 +1342,97 @@ public class HdApiTest {
 		}
 	}
 
+	@Test
+	public void releaseCallbacksAreReusedOnlyForTheSamePeerAfterRelease() {
+		api.pingIsAsync = true;
+		var releases = new java.util.ArrayList<Runnable>();
+		var other = new java.util.concurrent.atomic.AtomicReference<Runnable>();
+		var cleaned = new java.util.concurrent.atomic.AtomicInteger();
+		var listener = eventBus.register(PluginMessage.class, message -> {
+			if (!message.getName().equals("result:ping"))
+				return;
+			@SuppressWarnings("unchecked")
+			var retain = (java.util.function.Function<String, Runnable>) message.getData().get("retain");
+			releases.add(retain.apply("a"));
+			if (releases.size() == 3)
+				other.set(retain.apply("b"));
+		}, 0);
+		try {
+			for (int i = 0; i < 2; i++) {
+				post(from("a"), "command:ping:" + i, Map.of("later", true));
+				api.pending.get(i).complete(new HdApi.AsyncResult(Map.of(), cleaned::incrementAndGet));
+			}
+			assertTrue(releases.get(0) != releases.get(1));
+			releases.get(0).run();
+			assertEquals(1, cleaned.get());
+			post(from("a"), "command:ping:2", Map.of("later", true));
+			api.pending.get(2).complete(new HdApi.AsyncResult(Map.of(), cleaned::incrementAndGet));
+			assertSame(releases.get(0), releases.get(2));
+			assertTrue(releases.get(2) != other.get());
+			// Misusing the old callback can release a's new lease, but cannot release b's lease.
+			releases.get(0).run();
+			releases.get(0).run();
+			assertEquals(1, cleaned.get());
+			other.get().run();
+			assertEquals(2, cleaned.get());
+			releases.get(1).run();
+			assertEquals(3, cleaned.get());
+		} finally {
+			eventBus.unregister(listener);
+		}
+	}
+
+	@Test
+	public void unretainedResultsDoNotAllocateLeaseState() throws Exception {
+		api.pingIsAsync = true;
+		var dispatchers = new java.util.ArrayList<Object>();
+		var listener = eventBus.register(PluginMessage.class, message -> {
+			if (message.getName().equals("result:ping"))
+				dispatchers.add(message.getData().get("retain"));
+		}, 0);
+		try {
+			for (int i = 0; i < 2; i++) {
+				post(from("a"), "command:ping:" + i, Map.of("later", true));
+				api.pending.get(i).complete(new HdApi.AsyncResult(Map.of(), null));
+			}
+			assertSame(dispatchers.get(0), dispatchers.get(1));
+			var poolsField = HdApi.class.getDeclaredField("releasePools");
+			poolsField.setAccessible(true);
+			assertTrue(((Map<?, ?>) poolsField.get(api)).isEmpty());
+		} finally {
+			eventBus.unregister(listener);
+		}
+	}
+
+	@Test
+	public void earlyReleaseIsNotReusedDuringNestedDelivery() {
+		api.pingIsAsync = true;
+		var outer = new java.util.concurrent.atomic.AtomicReference<Runnable>();
+		var nested = new java.util.concurrent.atomic.AtomicReference<Runnable>();
+		var listener = eventBus.register(PluginMessage.class, message -> {
+			if (!message.getName().equals("result:ping"))
+				return;
+			@SuppressWarnings("unchecked")
+			var retain = (java.util.function.Function<String, Runnable>) message.getData().get("retain");
+			Runnable release = retain.apply("a");
+			if ("outer".equals(message.getData().get("id"))) {
+				outer.set(release);
+				release.run();
+				post(from("a"), "command:ping:inner");
+				assertSame(release, retain.apply("a"));
+			} else {
+				nested.set(release);
+				release.run();
+			}
+		}, 0);
+		try {
+			post(from("a"), "command:ping:outer");
+			assertNotNull(outer.get());
+			assertNotNull(nested.get());
+			assertTrue(outer.get() != nested.get());
+		} finally {
+			eventBus.unregister(listener);
+		}
+	}
+
 }
