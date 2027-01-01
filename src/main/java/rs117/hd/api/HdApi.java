@@ -3,7 +3,8 @@ package rs117.hd.api;
 import com.google.common.collect.HashMultimap;
 import com.google.common.collect.SetMultimap;
 import java.awt.Color;
-import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -13,7 +14,7 @@ import javax.inject.Inject;
 import javax.inject.Singleton;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import net.runelite.api.Model;
+import net.runelite.api.*;
 import net.runelite.client.eventbus.EventBus;
 import net.runelite.client.eventbus.Subscribe;
 import net.runelite.client.events.PluginMessage;
@@ -21,24 +22,15 @@ import rs117.hd.model.PluginModelRegistry;
 import rs117.hd.scene.PluginAtmosphereRegistry;
 
 /**
- * Lets other plugins talk to 117 HD through {@link PluginMessage}s on RuneLite's {@link EventBus}:
- * - namespace: "117hd:v1.0:<sender-id>[:<target-id>]", where a missing target means 117 HD, and "*" everyone
- * - name: "<type>:<name>[:<message-id>]"
- * - data: the message's parameters
- * Plugins can message each other in the same format, with their own IDs as targets. Those messages reach their
- * targets directly on the {@link EventBus}, and 117 HD ignores them.
- * <p>
- * Replies are sent to "117hd:v1.0:117hd:<sender-id>". A command which returns a value is answered with
- * "result:<command>[:<message-id>]", before the message's post returns for synchronous commands, or once the value is
- * ready for asynchronous ones, which therefore require a message ID. Failures are always answered, as
- * "error:<error>[:<message-id>]" with a "message" entry, since the {@link EventBus} swallows exceptions.
- * Messages sent to everyone are never answered with errors.
- * Messages are handled on whichever thread posts them, and results of asynchronous commands are sent from whichever
- * thread completes them.
- * <p>
- * Events: "startup" and "shutdown" are sent to everyone. Other events are sent to plugins which subscribed with
- * "subscribe:<event>", until they send "unsubscribe:<event>" or "command:reset". Subscribing twice has no effect.
- * Events other plugins send to 117 HD are posted on the {@link EventBus} as {@link HdEvent}s.
+ * Transport over RuneLite's EventBus using namespace "117hd:v1" and fixed operation names such as "command:ping".
+ * The envelope contains sender, target (omitted means HD, "*" means broadcast), id, and a data map.
+ * IDs are nonempty strings or Integer/Long values and required for async commands. Replies echo the ID.
+ * Routing identities are not authenticated. Broadcast errors are returned to the sender; replies are terminal.
+ * Envelopes and synchronous payloads are borrowed until callbacks return. Copy anything retained.
+ * Async execution snapshots the map, not its mutable values, which need command-specific ownership.
+ * Sync execution runs on the posting thread. Async replies from an earlier HD session are suppressed.
+ * Subscriptions indicate demand: an event is broadcast once when subscribed, rather than targeted to each subscriber.
+ * Startup/shutdown are unconditional broadcasts. Shutdown clears subscriptions and settings.
  * <p>
  * Commands:
  * - ping: no parameters. Synchronous, answered with an empty result. Lets a plugin check that 117 HD is running with
@@ -66,9 +58,9 @@ import rs117.hd.scene.PluginAtmosphereRegistry;
 @Slf4j
 @Singleton
 public class HdApi {
-	static final String NAMESPACE = "117hd:v1.0";
+	static final String NAMESPACE = "117hd:v1";
 	static final String SELF = "117hd";
-	static final String EVERYONE = "*";
+	static final String BROADCAST = "*";
 
 	public enum Type {
 		subscribe,
@@ -81,7 +73,9 @@ public class HdApi {
 
 	public enum Event {
 		startup,
-		shutdown,
+		shutdown;
+
+		final String messageName = "event:" + name();
 	}
 
 	@RequiredArgsConstructor
@@ -94,18 +88,23 @@ public class HdApi {
 		reset(false, false),
 		;
 
+		final String requestName = "command:" + name();
+		final String resultName = "result:" + name();
+
 		public final boolean isAsync;
 		public final boolean expectsResult;
 	}
 
 	public enum Error {
 		protocol,
-		exception,
+		exception;
+
+		final String messageName = "error:" + name();
 	}
 
 	/**
 	 * Posted on the {@link EventBus} whenever an event's subscribers change, so that whatever produces a heavy event
-	 * only does the work while someone is listening. Posted on the thread which made the change, in order.
+	 * only does the work while someone is listening.
 	 */
 	@RequiredArgsConstructor
 	public static final class HdSubscriptionChanged {
@@ -134,16 +133,36 @@ public class HdApi {
 	private PluginAtmosphereRegistry pluginAtmosphere;
 
 	private final SetMultimap<Event, String> subscribers = HashMultimap.create();
+	private volatile Object session;
+
+	@RequiredArgsConstructor
+	private static final class Request {
+		final Type type;
+		final Enum<?> operation;
+	}
+
+	private static final Map<String, Request> REQUESTS = new HashMap<>();
+	static {
+		for (Command command : Command.values())
+			REQUESTS.put(command.requestName, new Request(Type.command, command));
+		for (Event event : Event.values()) {
+			REQUESTS.put("subscribe:" + event.name(), new Request(Type.subscribe, event));
+			REQUESTS.put("unsubscribe:" + event.name(), new Request(Type.unsubscribe, event));
+			REQUESTS.put(event.messageName, new Request(Type.event, event));
+		}
+	}
+
 
 	public void startUp() {
-		// A message handled on another thread during the last shutdown may have left state behind
 		clear();
+		session = new Object();
 		eventBus.register(this);
-		send(EVERYONE, Type.event, Event.startup.name(), null, Map.of());
+		send(BROADCAST, Event.startup.messageName, null, Map.of());
 	}
 
 	public void shutDown() {
-		send(EVERYONE, Type.event, Event.shutdown.name(), null, Map.of());
+		session = null;
+		send(BROADCAST, Event.shutdown.messageName, null, Map.of());
 		eventBus.unregister(this);
 		clear();
 	}
@@ -162,94 +181,74 @@ public class HdApi {
 		}
 	}
 
-	/**
-	 * Sends an event to each plugin subscribed to it.
-	 */
+	/** Broadcast once if any plugin has expressed interest. */
 	public void sendEvent(Event event, Map<String, Object> data) {
-		String[] targets;
-		synchronized (subscribers) {
-			targets = subscribers.get(event).toArray(new String[0]);
-		}
-		for (String target : targets)
-			send(target, Type.event, event.name(), null, data);
+		if (session != null && hasSubscriberFor(event))
+			send(BROADCAST, event.messageName, null, data);
 	}
 
 	@Subscribe
 	public void onPluginMessage(PluginMessage message) {
-		if (!message.getNamespace().startsWith(NAMESPACE + ":"))
+		Object requestSession = session;
+		if (requestSession == null || !NAMESPACE.equals(message.getNamespace()))
 			return;
 
-		String[] namespace = message.getNamespace().substring(NAMESPACE.length() + 1).split(":", -1);
-		String sender = namespace[0];
-		String target = namespace.length > 1 ? namespace[1] : SELF;
-		if (sender.equals(SELF) || namespace.length > 2 || !target.equals(SELF) && !target.equals(EVERYONE))
-			return; // Our own messages, or meant for someone else
-		boolean toEveryone = target.equals(EVERYONE);
-
-		String[] name = message.getName().split(":", 3);
-		String typeName = name[0];
-		String messageName = name.length > 1 ? name[1] : "";
-		String messageId = name.length > 2 ? name[2] : null;
-		if (sender.isEmpty()) {
-			// There's no one to reply to
-			if (!toEveryone)
-				fail(EVERYONE, Error.protocol, messageId, "The namespace lacks a sender ID: \"" + NAMESPACE + ":<sender-id>\"");
+		var envelope = message.getData();
+		Object senderValue = envelope.get("sender");
+		if (SELF.equals(senderValue))
 			return;
-		}
-		if (messageName.isEmpty()) {
-			if (!toEveryone)
-				fail(sender, Error.protocol, messageId, "Expected a name like \"<type>:<name>[:<message-id>]\"");
+		Object target = envelope.get("target");
+		if (target != null && !SELF.equals(target) && !BROADCAST.equals(target))
+			return;
+		// Replies are terminal, including malformed replies, to avoid error-response loops.
+		String name = message.getName();
+		if (name.startsWith("result:") || name.startsWith("error:"))
+			return;
+		Object id = envelope.get("id");
+		if (!(senderValue instanceof String) || ((String) senderValue).isEmpty() || BROADCAST.equals(senderValue)) {
+			fail(BROADCAST, Error.protocol, null, "Expected a nonempty sender ID other than '*'");
 			return;
 		}
-
-		Type type = parse(Type.class, typeName);
-		if (type == null) {
-			if (!toEveryone)
-				fail(sender, Error.protocol, messageId, "Unknown message type \"" + typeName + "\", expected one of " + Arrays.toString(Type.values()));
+		String sender = (String) senderValue;
+		if (id != null && !(id instanceof Integer) && !(id instanceof Long) &&
+			(!(id instanceof String) || ((String) id).isEmpty())) {
+			fail(sender, Error.protocol, null, "Expected id to be a nonempty String, Integer or Long");
 			return;
 		}
-
-		switch (type) {
+		Request request = REQUESTS.get(name);
+		if (request == null) {
+			fail(sender, Error.protocol, id, "Unknown request: " + name);
+			return;
+		}
+		Object payload = envelope.get("data");
+		if (payload != null && !(payload instanceof Map)) {
+			fail(sender, Error.protocol, id, "Expected data to be a Map<String, Object>");
+			return;
+		}
+		@SuppressWarnings("unchecked")
+		Map<String, Object> data = payload == null ? Map.of() : (Map<String, Object>) payload;
+		switch (request.type) {
 			case subscribe:
 			case unsubscribe:
+				setSubscribed(sender, (Event) request.operation, request.type == Type.subscribe);
+				break;
 			case event:
-				Event event = parse(Event.class, messageName);
-				if (event == null) {
-					if (!toEveryone)
-						fail(sender, Error.protocol, messageId, "Unknown event \"" + messageName + "\", expected one of " + Arrays.toString(Event.values()));
-					return;
-				}
-				if (type == Type.event) {
-					eventBus.post(new HdEvent(sender, event, message.getData()));
-				} else {
-					setSubscribed(sender, event, type == Type.subscribe);
-				}
+				eventBus.post(new HdEvent(sender, (Event) request.operation, data));
 				break;
 			case command:
-				Command command = parse(Command.class, messageName);
-				if (command == null) {
-					if (!toEveryone)
-						fail(sender, Error.protocol, messageId, "Unknown command \"" + messageName + "\", expected one of " + Arrays.toString(Command.values()));
+				Command command = (Command) request.operation;
+				if (isAsync(command) && id == null) {
+					fail(sender, Error.protocol, null, "Asynchronous commands require an id");
 					return;
 				}
-				if (isAsync(command) && command.expectsResult && messageId == null) {
-					if (!toEveryone)
-						fail(sender, Error.protocol, null, "The asynchronous command needs a message ID for its result: \"command:" + command + ":<message-id>\"");
-					return;
-				}
-				run(sender, command, messageId, message.getData());
+				run(requestSession, sender, command, id, data);
 				break;
 			default:
-				// 117 HD doesn't send commands to other plugins, so expects no results or errors
-				if (!toEveryone)
-					fail(sender, Error.protocol, messageId, "Unexpected message type \"" + typeName + "\"");
-				break;
+				throw new IllegalStateException("Unexpected request type: " + request.type);
 		}
 	}
 
 	private void setSubscribed(String sender, Event event, boolean subscribe) {
-		// Posted while holding the lock, so that changes made on different threads are seen in the order they happened.
-		// Handlers may call back into the API on the same thread, but mustn't wait on other threads which might.
 		synchronized (subscribers) {
 			boolean changed = subscribe ? subscribers.put(event, sender) : subscribers.remove(event, sender);
 			if (changed)
@@ -257,30 +256,40 @@ public class HdApi {
 		}
 	}
 
-	/**
-	 * Runs a command and answers once it completes. Arguments which don't fit the command are reported as protocol
-	 * errors, and other exceptions as exceptions.
-	 */
-	private void run(String sender, Command command, @Nullable String messageId, Map<String, Object> data) {
-		CompletableFuture<Map<String, Object>> result;
+	private void run(Object requestSession, String sender, Command command, @Nullable Object id, Map<String, Object> data) {
 		try {
-			result = execute(sender, command, data);
-		} catch (Exception ex) {
-			result = CompletableFuture.failedFuture(ex);
-		}
-
-		result.whenComplete((value, ex) -> {
-			if (ex instanceof CompletionException && ex.getCause() != null)
-				ex = ex.getCause();
-			if (ex instanceof IllegalArgumentException) {
-				fail(sender, Error.protocol, messageId, command + ": " + ex.getMessage());
-			} else if (ex != null) {
-				log.debug("API command {} from {} failed", command, sender, ex);
-				fail(sender, Error.exception, messageId, command + ": " + ex);
-			} else if (command.expectsResult) {
-				send(sender, Type.result, command.name(), messageId, value == null ? Map.of() : value);
+			if (isAsync(command)) {
+				// The caller may reuse its map as soon as post returns. Mutable values need command-specific ownership.
+				executeAsync(sender, command, new HashMap<>(data)).whenComplete((value, ex) -> {
+					if (session == requestSession)
+						complete(sender, command, id, value, ex);
+				});
+			} else {
+				Map<String, Object> value = execute(sender, command, data);
+				if (session == requestSession)
+					complete(sender, command, id, value, null);
 			}
-		});
+		} catch (Exception ex) {
+			if (session == requestSession)
+				complete(sender, command, id, null, ex);
+		}
+	}
+
+	private void complete(String sender, Command command, @Nullable Object id, Map<String, Object> value, Throwable ex) {
+		if (ex instanceof CompletionException && ex.getCause() != null)
+			ex = ex.getCause();
+		if (ex instanceof IllegalArgumentException) {
+			fail(sender, Error.protocol, id, command + ": " + ex.getMessage());
+		} else if (ex != null) {
+			log.debug("API command {} from {} failed", command, sender, ex);
+			fail(sender, Error.exception, id, command + ": " + ex);
+		} else if (command.expectsResult || isAsync(command)) {
+			send(sender, command.resultName, id, value == null ? Map.of() : value);
+		}
+	}
+
+	CompletableFuture<Map<String, Object>> executeAsync(String sender, Command command, Map<String, Object> data) {
+		throw new UnsupportedOperationException("No asynchronous implementation for " + command);
 	}
 
 	/**
@@ -291,9 +300,9 @@ public class HdApi {
 	}
 
 	/**
-	 * Carries out a command. The result may complete later, on any thread.
+	 * Carries out a synchronous command on the posting thread.
 	 */
-	CompletableFuture<Map<String, Object>> execute(String sender, Command command, Map<String, Object> data) {
+	Map<String, Object> execute(String sender, Command command, Map<String, Object> data) {
 		switch (command) {
 			case ping:
 				break;
@@ -342,8 +351,10 @@ public class HdApi {
 				pluginModels.clear(sender);
 				pluginAtmosphere.clear(sender);
 				break;
+			default:
+				throw new UnsupportedOperationException("No synchronous implementation for " + command);
 		}
-		return CompletableFuture.completedFuture(Map.of());
+		return Map.of();
 	}
 
 	private static <T> T argument(Map<String, Object> data, String key, Class<T> type, boolean optional) {
@@ -355,22 +366,17 @@ public class HdApi {
 		return type.cast(value);
 	}
 
-	@Nullable
-	private static <T extends Enum<T>> T parse(Class<T> type, String name) {
-		try {
-			return Enum.valueOf(type, name);
-		} catch (IllegalArgumentException ex) {
-			return null;
-		}
-	}
-
-	private void fail(String target, Error error, @Nullable String messageId, String message) {
+	private void fail(String target, Error error, @Nullable Object id, String message) {
 		log.debug("API error for {}: {}: {}", target, error, message);
-		send(target, Type.error, error.name(), messageId, Map.of("message", message));
+		send(target, error.messageName, id, Map.of("message", message));
 	}
 
-	private void send(String target, Type type, String name, @Nullable String messageId, Map<String, Object> data) {
-		String fullName = type + ":" + name + (messageId == null ? "" : ":" + messageId);
-		eventBus.post(new PluginMessage(NAMESPACE + ":" + SELF + ":" + target, fullName, data));
+	private void send(String target, String name, @Nullable Object id, Map<String, Object> data) {
+		Map<String, Object> envelope = new HashMap<>();
+		envelope.put("sender", SELF);
+		envelope.put("target", target);
+		envelope.put("id", id);
+		envelope.put("data", data);
+		eventBus.post(new PluginMessage(NAMESPACE, name, Collections.unmodifiableMap(envelope)));
 	}
 }

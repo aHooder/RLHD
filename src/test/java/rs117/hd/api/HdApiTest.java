@@ -6,6 +6,7 @@ import java.lang.ref.WeakReference;
 import java.lang.reflect.Array;
 import java.lang.reflect.Proxy;
 import java.util.List;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -39,7 +40,8 @@ public class HdApiTest {
 	 */
 	public static class TestHdApi extends HdApi {
 		final List<CompletableFuture<Map<String, Object>>> pending = new CopyOnWriteArrayList<>();
-		boolean pingIsAsync;
+		volatile boolean pingIsAsync;
+		final List<Map<String, Object>> asyncInputs = new CopyOnWriteArrayList<>();
 
 		@Override
 		boolean isAsync(Command command) {
@@ -47,15 +49,21 @@ public class HdApiTest {
 		}
 
 		@Override
-		CompletableFuture<Map<String, Object>> execute(String sender, Command command, Map<String, Object> data) {
+		Map<String, Object> execute(String sender, Command command, Map<String, Object> data) {
 			if (data.containsKey("throw"))
 				throw new IllegalStateException("thrown on purpose");
+			return super.execute(sender, command, data);
+		}
+
+		@Override
+		CompletableFuture<Map<String, Object>> executeAsync(String sender, Command command, Map<String, Object> data) {
+			asyncInputs.add(data);
 			if (command == Command.ping && data.containsKey("later")) {
 				var future = new CompletableFuture<Map<String, Object>>();
 				pending.add(future);
 				return future;
 			}
-			return super.execute(sender, command, data);
+			return CompletableFuture.completedFuture(execute(sender, command, data));
 		}
 	}
 
@@ -69,8 +77,8 @@ public class HdApiTest {
 
 		@Subscribe
 		public void onPluginMessage(PluginMessage message) {
-			if (message.getNamespace().startsWith(HdApi.NAMESPACE + ":" + HdApi.SELF + ":"))
-				messages.add(message);
+			if (HdApi.NAMESPACE.equals(message.getNamespace()) && HdApi.SELF.equals(message.getData().get("sender")))
+				messages.add(snapshot(message));
 		}
 
 		@Subscribe
@@ -80,7 +88,7 @@ public class HdApiTest {
 
 		@Subscribe
 		public void onHdEvent(HdApi.HdEvent event) {
-			events.add(event);
+			events.add(new HdApi.HdEvent(event.senderId, event.event, new HashMap<>(event.data)));
 		}
 
 		PluginMessage only() {
@@ -120,7 +128,9 @@ public class HdApiTest {
 	}
 
 	private void post(String namespace, String name, Map<String, Object> data) {
-		eventBus.post(new PluginMessage(namespace, name, data));
+		if (data.containsKey("later"))
+			api.pingIsAsync = true;
+		eventBus.post(request(namespace, name, data));
 	}
 
 	private static String from(String sender) {
@@ -129,6 +139,43 @@ public class HdApiTest {
 
 	private static String to(String target) {
 		return HdApi.NAMESPACE + ":" + HdApi.SELF + ":" + target;
+	}
+
+	// Compact fixture notation only. Every posted message uses the new envelope, not a legacy wire format.
+	static PluginMessage request(String address, String operation, Map<String, Object> data) {
+		String prefix = HdApi.NAMESPACE + ":";
+		if (!address.startsWith(prefix))
+			return new PluginMessage(address, operation, data);
+		String[] route = address.substring(prefix.length()).split(":", 2);
+		String[] name = operation.split(":", 3);
+		Map<String, Object> envelope = new HashMap<>();
+		envelope.put("sender", route[0]);
+		if (route.length > 1)
+			envelope.put("target", route[1]);
+		if (name.length > 2)
+			envelope.put("id", name[2]);
+		envelope.put("data", data);
+		return new PluginMessage(HdApi.NAMESPACE, name.length > 2 ? name[0] + ":" + name[1] : operation, envelope);
+	}
+
+	static PluginMessage snapshot(PluginMessage message) {
+		Map<String, Object> envelope = new HashMap<>(message.getData());
+		envelope.put("data", new HashMap<>(payload(message)));
+		return new PluginMessage(message.getNamespace(), message.getName(), envelope);
+	}
+
+	static String route(PluginMessage message) {
+		return message.getNamespace() + ":" + message.getData().get("sender") + ":" + message.getData().get("target");
+	}
+
+	static String messageName(PluginMessage message) {
+		Object id = message.getData().get("id");
+		return message.getName() + (id == null ? "" : ":" + id);
+	}
+
+	@SuppressWarnings("unchecked")
+	static Map<String, Object> payload(PluginMessage message) {
+		return (Map<String, Object>) message.getData().getOrDefault("data", Map.of());
 	}
 
 	private static Model model() {
@@ -158,30 +205,30 @@ public class HdApiTest {
 		api.shutDown();
 		api.startUp();
 		assertEquals(2, inbox.messages.size());
-		assertEquals(to("*"), inbox.messages.get(0).getNamespace());
-		assertEquals("event:shutdown", inbox.messages.get(0).getName());
-		assertEquals(to("*"), inbox.messages.get(1).getNamespace());
-		assertEquals("event:startup", inbox.messages.get(1).getName());
+		assertEquals(to("*"), route(inbox.messages.get(0)));
+		assertEquals("event:shutdown", messageName(inbox.messages.get(0)));
+		assertEquals(to("*"), route(inbox.messages.get(1)));
+		assertEquals("event:startup", messageName(inbox.messages.get(1)));
 	}
 
 	@Test
 	public void synchronousCommandIsAnsweredBeforePostReturns() {
 		post(from("a"), "command:ping:1");
 		var reply = inbox.only();
-		assertEquals(to("a"), reply.getNamespace());
-		assertEquals("result:ping:1", reply.getName());
+		assertEquals(to("a"), route(reply));
+		assertEquals("result:ping:1", messageName(reply));
 	}
 
 	@Test
 	public void messageIdMayContainColons() {
 		post(from("a"), "command:ping:x:y");
-		assertEquals("result:ping:x:y", inbox.only().getName());
+		assertEquals("result:ping:x:y", messageName(inbox.only()));
 	}
 
 	@Test
 	public void synchronousResultNeedsNoMessageId() {
 		post(from("a"), "command:ping");
-		assertEquals("result:ping", inbox.only().getName());
+		assertEquals("result:ping", messageName(inbox.only()));
 	}
 
 	@Test
@@ -195,17 +242,18 @@ public class HdApiTest {
 	public void asynchronousCommandWithResultNeedsMessageId() {
 		api.pingIsAsync = true;
 		post(from("a"), "command:ping", Map.of("later", true));
-		assertEquals("error:protocol", inbox.only().getName());
+		assertEquals("error:protocol", messageName(inbox.only()));
 		assertTrue("The command shouldn't have run", api.pending.isEmpty());
 
 		inbox.messages.clear();
 		post(from("a") + ":*", "command:ping");
-		assertTrue(inbox.messages.isEmpty());
+		assertEquals("error:protocol", messageName(inbox.only()));
+		inbox.messages.clear();
 
 		post(from("a"), "command:ping:1", Map.of("later", true));
 		assertTrue(inbox.messages.isEmpty());
 		api.pending.get(0).complete(Map.of());
-		assertEquals("result:ping:1", inbox.only().getName());
+		assertEquals("result:ping:1", messageName(inbox.only()));
 	}
 
 	@Test
@@ -216,9 +264,9 @@ public class HdApiTest {
 
 		api.pending.get(0).complete(Map.of("value", 42));
 		var reply = inbox.only();
-		assertEquals(to("a"), reply.getNamespace());
-		assertEquals("result:ping:1", reply.getName());
-		assertEquals(42, reply.getData().get("value"));
+		assertEquals(to("a"), route(reply));
+		assertEquals("result:ping:1", messageName(reply));
+		assertEquals(42, payload(reply).get("value"));
 	}
 
 	@Test
@@ -228,10 +276,10 @@ public class HdApiTest {
 		api.pending.get(1).complete(Map.of());
 		api.pending.get(0).complete(Map.of());
 		assertEquals(2, inbox.messages.size());
-		assertEquals(to("b"), inbox.messages.get(0).getNamespace());
-		assertEquals("result:ping:2", inbox.messages.get(0).getName());
-		assertEquals(to("a"), inbox.messages.get(1).getNamespace());
-		assertEquals("result:ping:1", inbox.messages.get(1).getName());
+		assertEquals(to("b"), route(inbox.messages.get(0)));
+		assertEquals("result:ping:2", messageName(inbox.messages.get(0)));
+		assertEquals(to("a"), route(inbox.messages.get(1)));
+		assertEquals("result:ping:1", messageName(inbox.messages.get(1)));
 	}
 
 	@Test
@@ -240,7 +288,7 @@ public class HdApiTest {
 		var thread = new Thread(() -> api.pending.get(0).complete(Map.of()));
 		thread.start();
 		thread.join();
-		assertEquals("result:ping:1", inbox.only().getName());
+		assertEquals("result:ping:1", messageName(inbox.only()));
 	}
 
 	@Test
@@ -248,56 +296,55 @@ public class HdApiTest {
 		post(from("a"), "command:ping:1", Map.of("later", true));
 		api.pending.get(0).completeExceptionally(new IllegalStateException("failed later"));
 		var reply = inbox.only();
-		assertEquals("error:exception:1", reply.getName());
-		assertTrue(((String) reply.getData().get("message")).contains("failed later"));
+		assertEquals("error:exception:1", messageName(reply));
+		assertTrue(((String) payload(reply).get("message")).contains("failed later"));
 	}
 
 	@Test
 	public void throwingCommandIsAnsweredWithAnExceptionEvenWithoutMessageId() {
 		post(from("a"), "command:setObjectId", Map.of("models", new Model[0], "objectId", 1, "throw", true));
 		var reply = inbox.only();
-		assertEquals(to("a"), reply.getNamespace());
-		assertEquals("error:exception", reply.getName());
-		assertTrue(((String) reply.getData().get("message")).contains("thrown on purpose"));
+		assertEquals(to("a"), route(reply));
+		assertEquals("error:exception", messageName(reply));
+		assertTrue(((String) payload(reply).get("message")).contains("thrown on purpose"));
 	}
 
 	@Test
 	public void malformedMessagesAreAnsweredWithProtocolErrors() {
-		String[] names = { "", "command", "command:", "nonsense:ping", "command:nonsense", "subscribe:nonsense", "event:nonsense", "result:ping" };
+		String[] names = { "", "command", "command:", "nonsense:ping", "command:nonsense", "subscribe:nonsense", "event:nonsense" };
 		for (String name : names) {
 			inbox.messages.clear();
 			post(from("a"), name);
 			var reply = inbox.only();
-			assertEquals(name, to("a"), reply.getNamespace());
-			assertTrue(name, reply.getName().startsWith("error:protocol"));
-			assertNotNull(name, reply.getData().get("message"));
+			assertEquals(name, to("a"), route(reply));
+			assertTrue(name, messageName(reply).startsWith("error:protocol"));
+			assertNotNull(name, payload(reply).get("message"));
 		}
 	}
 
 	@Test
 	public void errorKeepsTheMessageId() {
 		post(from("a"), "command:nonsense:7");
-		assertEquals("error:protocol:7", inbox.only().getName());
+		assertEquals("error:protocol:7", messageName(inbox.only()));
 	}
 
 	@Test
 	public void missingSenderIsReportedToEveryone() {
 		post(HdApi.NAMESPACE + ":", "command:ping");
 		var reply = inbox.only();
-		assertEquals(to("*"), reply.getNamespace());
-		assertEquals("error:protocol", reply.getName());
+		assertEquals(to("*"), route(reply));
+		assertEquals("error:protocol", messageName(reply));
 	}
 
 	@Test
-	public void messagesToEveryoneAreHandledButNeverAnsweredWithErrors() {
-		post(from("a") + ":*", "command:ping:1");
-		assertEquals("result:ping:1", inbox.only().getName());
-
+	public void broadcastCommandsReturnErrorsToTheirSender() {
+		post(from("a") + ":*", "command:nonsense:7");
+		assertEquals(to("a"), route(inbox.only()));
+		assertEquals("error:protocol:7", messageName(inbox.only()));
 		inbox.messages.clear();
-		for (String name : new String[] { "", "nonsense:ping", "command:nonsense", "subscribe:nonsense", "event:nonsense", "result:ping" })
-			post(from("a") + ":*", name);
-		post(HdApi.NAMESPACE + "::*", "command:ping");
-		assertTrue(inbox.messages.toString(), inbox.messages.isEmpty());
+		post(from("a") + ":*", "command:setFog:8", Map.of("depth", -2));
+		assertEquals(to("a"), route(inbox.only()));
+		assertEquals("error:protocol:8", messageName(inbox.only()));
 	}
 
 	@Test
@@ -310,20 +357,20 @@ public class HdApiTest {
 
 		// Looks like 117 HD's own message, so the inbox records it, but it isn't answered
 		post(to("a"), "command:ping:1");
-		assertEquals("command:ping:1", inbox.only().getName());
+		assertEquals("command:ping:1", messageName(inbox.only()));
 
 		inbox.messages.clear();
 
 		post(from("a") + ":117hd", "command:ping:1");
-		assertEquals("result:ping:1", inbox.only().getName());
+		assertEquals("result:ping:1", messageName(inbox.only()));
 	}
 
 	@Test
 	public void pluginsCanMessageEachOtherThroughTheApiNamespace() {
 		List<PluginMessage> received = new CopyOnWriteArrayList<>();
 		var subscriber = eventBus.register(PluginMessage.class, message -> {
-			if (message.getNamespace().equals(from("a") + ":b") || message.getNamespace().equals(from("a") + ":*"))
-				received.add(message);
+			if (route(message).equals(from("a") + ":b") || route(message).equals(from("a") + ":*"))
+				received.add(snapshot(message));
 		}, 0);
 		post(from("a") + ":b", "event:hello", Map.of("value", 1));
 		post(from("a") + ":c", "event:hello");
@@ -331,8 +378,8 @@ public class HdApiTest {
 		eventBus.unregister(subscriber);
 
 		assertEquals(2, received.size());
-		assertEquals(1, received.get(0).getData().get("value"));
-		assertTrue(inbox.messages.isEmpty());
+		assertEquals(1, payload(received.get(0)).get("value"));
+		assertEquals("error:protocol", messageName(inbox.only()));
 	}
 
 	@Test
@@ -344,19 +391,15 @@ public class HdApiTest {
 		assertFalse(api.hasSubscriberFor(HdApi.Event.shutdown));
 
 		api.sendEvent(HdApi.Event.startup, Map.of("value", 1));
-		assertEquals(2, inbox.messages.size());
-		for (var message : inbox.messages) {
-			assertEquals("event:startup", message.getName());
-			assertEquals(1, message.getData().get("value"));
-		}
-		assertTrue(inbox.messages.stream().anyMatch(m -> m.getNamespace().equals(to("a"))));
-		assertTrue(inbox.messages.stream().anyMatch(m -> m.getNamespace().equals(to("b"))));
+		assertEquals(to("*"), route(inbox.only()));
+		assertEquals("event:startup", messageName(inbox.only()));
+		assertEquals(1, payload(inbox.only()).get("value"));
 
 		post(from("a"), "unsubscribe:startup");
 		assertTrue(api.hasSubscriberFor(HdApi.Event.startup));
 		inbox.messages.clear();
 		api.sendEvent(HdApi.Event.startup, Map.of());
-		assertEquals(to("b"), inbox.only().getNamespace());
+		assertEquals(to("*"), route(inbox.only()));
 
 		post(from("b"), "unsubscribe:startup");
 		post(from("b"), "unsubscribe:startup");
@@ -392,7 +435,7 @@ public class HdApiTest {
 		assertSame(HdApi.Event.shutdown, inbox.events.get(1).event);
 
 		post(from("a"), "event:nonsense");
-		assertEquals("error:protocol", inbox.only().getName());
+		assertEquals("error:protocol", messageName(inbox.only()));
 		assertEquals(2, inbox.events.size());
 	}
 
@@ -425,8 +468,8 @@ public class HdApiTest {
 			inbox.messages.clear();
 			post(from("a"), "command:setObjectId:1", data);
 			var reply = inbox.only();
-			assertEquals(data.toString(), "error:protocol:1", reply.getName());
-			assertTrue(((String) reply.getData().get("message")).startsWith("setObjectId: "));
+			assertEquals(data.toString(), "error:protocol:1", messageName(reply));
+			assertTrue(((String) payload(reply).get("message")).startsWith("setObjectId: "));
 		}
 	}
 
@@ -494,8 +537,8 @@ public class HdApiTest {
 			inbox.messages.clear();
 			post(from("a"), "command:setUnlit:1", data);
 			var reply = inbox.only();
-			assertEquals(data.toString(), "error:protocol:1", reply.getName());
-			assertTrue(((String) reply.getData().get("message")).startsWith("setUnlit: "));
+			assertEquals(data.toString(), "error:protocol:1", messageName(reply));
+			assertTrue(((String) payload(reply).get("message")).startsWith("setUnlit: "));
 		}
 	}
 
@@ -732,8 +775,8 @@ public class HdApiTest {
 			inbox.messages.clear();
 			post(from("a"), "command:setLight:1", data);
 			var reply = inbox.only();
-			assertEquals(data.toString(), "error:protocol:1", reply.getName());
-			assertTrue(((String) reply.getData().get("message")).startsWith("setLight: "));
+			assertEquals(data.toString(), "error:protocol:1", messageName(reply));
+			assertTrue(((String) payload(reply).get("message")).startsWith("setLight: "));
 		}
 		assertEquals(1, withFog(area(0, 0)).pluginAmbientScale, 0);
 	}
@@ -791,8 +834,8 @@ public class HdApiTest {
 			inbox.messages.clear();
 			post(from("a"), "command:setFog:1", data);
 			var reply = inbox.only();
-			assertEquals(data.toString(), "error:protocol:1", reply.getName());
-			assertTrue(((String) reply.getData().get("message")).startsWith("setFog: "));
+			assertEquals(data.toString(), "error:protocol:1", messageName(reply));
+			assertTrue(((String) payload(reply).get("message")).startsWith("setFog: "));
 		}
 		assertEquals(0, withFog(area(0, 0)).fogDepth, 0);
 	}
@@ -862,15 +905,15 @@ public class HdApiTest {
 	}
 
 	@Test
-	public void stateLeftByAMessageHandledDuringShutdownIsClearedOnStart() {
+	public void messagesAfterShutdownAreIgnored() {
 		Model a = model();
 		api.shutDown();
-		// As if another thread was still handling these when 117 HD shut down
-		api.onPluginMessage(new PluginMessage(from("a"), "subscribe:startup", Map.of()));
-		api.onPluginMessage(new PluginMessage(from("a"), "command:setObjectId", Map.of("models", new Model[] { a }, "objectId", 1)));
-		api.onPluginMessage(new PluginMessage(from("a"), "command:setFog", Map.of("depth", 40, "fade", 10)));
-		api.onPluginMessage(new PluginMessage(from("a"), "command:setLight", Map.of("ambient", 0.5)));
-		assertTrue(api.hasSubscriberFor(HdApi.Event.startup));
+		// Even direct calls must not accept new requests after shutdown.
+		api.onPluginMessage(request(from("a"), "subscribe:startup", Map.of()));
+		api.onPluginMessage(request(from("a"), "command:setObjectId", Map.of("models", new Model[] { a }, "objectId", 1)));
+		api.onPluginMessage(request(from("a"), "command:setFog", Map.of("depth", 40, "fade", 10)));
+		api.onPluginMessage(request(from("a"), "command:setLight", Map.of("ambient", 0.5)));
+		assertFalse(api.hasSubscriberFor(HdApi.Event.startup));
 
 		api.startUp();
 		assertFalse(api.hasSubscriberFor(HdApi.Event.startup));
@@ -896,5 +939,58 @@ public class HdApiTest {
 		post(from("a"), "command:ping:1");
 		assertTrue(inbox.messages.isEmpty());
 		api.startUp();
+	}
+	@Test
+	public void fixedEnvelopeSupportsReusingIncomingMessages() {
+		Map<String, Object> envelope = new HashMap<>();
+		envelope.put("sender", "a");
+		envelope.put("id", 1L);
+		PluginMessage request = new PluginMessage(HdApi.NAMESPACE, "command:ping", envelope);
+		eventBus.post(request);
+		PluginMessage first = inbox.only();
+		assertEquals(HdApi.NAMESPACE, first.getNamespace());
+		assertEquals("result:ping", first.getName());
+		assertEquals("a", first.getData().get("target"));
+		assertEquals(1L, first.getData().get("id"));
+		envelope.put("sender", "b");
+		envelope.put("id", 2L);
+		inbox.messages.clear();
+		eventBus.post(request);
+		assertEquals("b", inbox.only().getData().get("target"));
+		assertEquals(2L, inbox.only().getData().get("id"));
+		assertEquals("a", first.getData().get("target"));
+	}
+
+	@Test
+	public void oldAsyncResultsAreIgnoredAfterRestart() {
+		post(from("a"), "command:ping:old", Map.of("later", true));
+		api.shutDown();
+		api.startUp();
+		inbox.messages.clear();
+		api.pending.get(0).complete(Map.of("value", 42));
+		assertTrue(inbox.messages.isEmpty());
+	}
+
+	@Test
+	public void asyncArgumentsAreSnapshottedBeforePostReturns() {
+		Map<String, Object> data = new HashMap<>();
+		data.put("later", true);
+		data.put("value", 1);
+		post(from("a"), "command:ping:1", data);
+		data.put("value", 2);
+		assertEquals(1, api.asyncInputs.get(0).get("value"));
+	}
+
+	@Test
+	public void repliesNeverProduceErrorLoops() {
+		eventBus.post(new PluginMessage(HdApi.NAMESPACE, "error:protocol", Map.of()));
+		eventBus.post(new PluginMessage(HdApi.NAMESPACE, "result:ping", Map.of("sender", "a", "target", "*")));
+		assertTrue(inbox.messages.isEmpty());
+	}
+
+	@Test
+	public void eventsWithoutSubscribersAreNotPosted() {
+		api.sendEvent(HdApi.Event.startup, Map.of());
+		assertTrue(inbox.messages.isEmpty());
 	}
 }

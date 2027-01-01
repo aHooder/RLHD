@@ -31,6 +31,11 @@ import rs117.hd.scene.PluginAtmosphereRegistry;
 import rs117.hd.scene.environments.Environment;
 import rs117.hd.utils.ColorUtils;
 
+import static rs117.hd.api.HdApiTest.request;
+import static rs117.hd.api.HdApiTest.route;
+import static rs117.hd.api.HdApiTest.messageName;
+import static rs117.hd.api.HdApiTest.payload;
+
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -98,7 +103,9 @@ public class HdApiThreadingTest {
 	}
 
 	private void post(String sender, String name, Map<String, Object> data) {
-		eventBus.post(new PluginMessage(HdApi.NAMESPACE + ":" + sender, name, data));
+		if (data.containsKey("later"))
+			api.pingIsAsync = true;
+		eventBus.post(request(HdApi.NAMESPACE + ":" + sender, name, data));
 	}
 
 	private static String to(String target) {
@@ -128,8 +135,8 @@ public class HdApiThreadingTest {
 		assertEquals(THREADS * perThread, inbox.messages.size());
 		Set<String> answered = new HashSet<>();
 		for (var message : inbox.messages) {
-			assertTrue(message.getName().startsWith("result:ping:"));
-			assertTrue("Answered twice: " + message, answered.add(message.getNamespace() + " " + message.getName()));
+			assertTrue(messageName(message).startsWith("result:ping:"));
+			assertTrue("Answered twice: " + message, answered.add(route(message) + " " + messageName(message)));
 		}
 		for (int t = 0; t < THREADS; t++) {
 			for (int i = 0; i < perThread; i++)
@@ -222,17 +229,17 @@ public class HdApiThreadingTest {
 		assertEquals(count, inbox.messages.size());
 		Map<String, PluginMessage> byId = new HashMap<>();
 		for (var message : inbox.messages) {
-			String id = message.getName().substring(message.getName().lastIndexOf(':') + 1);
+			String id = messageName(message).substring(messageName(message).lastIndexOf(':') + 1);
 			assertEquals("Answered twice: " + id, null, byId.put(id, message));
 		}
 		for (int i = 0; i < count; i++) {
 			var message = byId.get(String.valueOf(i));
-			assertEquals(to("p" + i % 5), message.getNamespace());
+			assertEquals(to("p" + i % 5), route(message));
 			if (i % 10 == 0) {
-				assertEquals("error:exception:" + i, message.getName());
+				assertEquals("error:exception:" + i, messageName(message));
 			} else {
-				assertEquals("result:ping:" + i, message.getName());
-				assertEquals(i, message.getData().get("value"));
+				assertEquals("result:ping:" + i, messageName(message));
+				assertEquals(i, payload(message).get("value"));
 			}
 		}
 	}
@@ -259,7 +266,7 @@ public class HdApiThreadingTest {
 		assertEquals(posted, inbox.messages.size());
 		Set<String> answered = new HashSet<>();
 		for (var message : inbox.messages)
-			assertTrue("Answered twice: " + message, answered.add(message.getNamespace() + " " + message.getName()));
+			assertTrue("Answered twice: " + message, answered.add(route(message) + " " + messageName(message)));
 	}
 
 	@Test
@@ -400,6 +407,6 @@ public class HdApiThreadingTest {
 		assertEquals(0, withFog().fogDepth, 0);
 		inbox.messages.clear();
 		post("p0", "command:ping:done", Map.of());
-		assertEquals("result:ping:done", inbox.only().getName());
+		assertEquals("result:ping:done", messageName(inbox.only()));
 	}
 }
