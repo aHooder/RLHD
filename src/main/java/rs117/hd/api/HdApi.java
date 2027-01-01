@@ -52,17 +52,17 @@ public class HdApi {
 	}
 
 	public enum Command {
-		ping(Command.RESULT),
+		ping,
 		pingAsync(Command.ASYNC),
-		capabilities(Command.RESULT),
-		setObjectId(Command.CLIENT_THREAD),
-		setUnlit(Command.CLIENT_THREAD),
-		setFog,
-		setLight,
+		capabilities,
+		setObjectId(Command.VOID | Command.CLIENT_THREAD),
+		setUnlit(Command.VOID | Command.CLIENT_THREAD),
+		setFog(Command.VOID),
+		setLight(Command.VOID),
 		;
 
-		private static final int RESULT = 2;
-		private static final int ASYNC = 1 | RESULT;
+		private static final int VOID = 2;
+		private static final int ASYNC = 1;
 		private static final int CLIENT_THREAD = 4;
 
 		final String requestName = "command:" + name();
@@ -77,8 +77,9 @@ public class HdApi {
 		}
 
 		Command(int flags) {
-			isAsync = (flags & ASYNC) == ASYNC;
-			expectsResult = (flags & RESULT) != 0;
+			isAsync = (flags & ASYNC) != 0;
+			// Async commands always acknowledge completion, including void commands.
+			expectsResult = isAsync || (flags & VOID) == 0;
 			requiresClientThread = (flags & CLIENT_THREAD) != 0;
 		}
 	}
