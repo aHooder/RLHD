@@ -1055,6 +1055,52 @@ public class HdApiTest {
 	}
 
 	@Test
+	public void asyncCopyIsolatesNestedDataAndPreservesAliases() {
+		int[] values = { 1, 2 };
+		Map<String, Object> data = new HashMap<>();
+		data.put("later", true);
+		data.put("values", values);
+		data.put("nested", List.of(values));
+		data.put("self", data);
+		post(from("a"), "command:ping:1", data);
+		values[0] = 9;
+		var copy = api.asyncInputs.get(0);
+		assertArrayEquals(new int[] { 1, 2 }, (int[]) copy.get("values"));
+		assertSame(copy.get("values"), ((List<?>) copy.get("nested")).get(0));
+		assertSame(copy, copy.get("self"));
+	}
+
+	@Test
+	public void asyncTransferUsesInputsDirectly() {
+		api.pingIsAsync = true;
+		var data = new HashMap<String, Object>();
+		data.put("later", true);
+		var envelope = new HashMap<>(request(from("a"), "command:ping:1", data).getData());
+		envelope.put("ownership", "transfer");
+		eventBus.post(new PluginMessage(HdApi.NAMESPACE, "command:ping", envelope));
+		assertSame(data, api.asyncInputs.get(0));
+	}
+
+	@Test
+	public void asyncOwnershipRejectsUnsafeContractsBeforeScheduling() {
+		api.pingIsAsync = true;
+		var data = Map.<String, Object>of("later", true);
+		for (String ownership : new String[] { "unknown", "borrow", "transfer" }) {
+			inbox.messages.clear();
+			var envelope = new HashMap<>(request(from("a"), "command:ping:1", data).getData());
+			envelope.put("ownership", ownership);
+			envelope.put("target", "*");
+			eventBus.post(new PluginMessage(HdApi.NAMESPACE, "command:ping", envelope));
+			assertEquals("error:protocol:1", messageName(inbox.only()));
+			assertTrue(api.pending.isEmpty());
+		}
+		inbox.messages.clear();
+		post(from("a"), "command:ping:1", Map.of("later", true, "unsupported", new Object()));
+		assertEquals("error:protocol:1", messageName(inbox.only()));
+		assertTrue(api.pending.isEmpty());
+	}
+
+	@Test
 	public void repliesNeverProduceErrorLoops() {
 		eventBus.post(new PluginMessage(HdApi.NAMESPACE, "error:protocol", Map.of()));
 		eventBus.post(new PluginMessage(HdApi.NAMESPACE, "result:ping", Map.of("sender", "a", "target", "*")));
@@ -1130,12 +1176,17 @@ public class HdApiTest {
 		var references = new java.util.concurrent.atomic.AtomicInteger(1);
 		int[] values = { 1, 2, 3 };
 		var envelope = new HashMap<>(request(from("a"), "command:pingAsync:1", Map.of("values", values)).getData());
-		envelope.put("retain", (Runnable) references::incrementAndGet);
-		envelope.put("release", (Runnable) references::decrementAndGet);
+		envelope.put("ownership", "borrow");
+		envelope.put("retain", (java.util.function.Function<String, Runnable>) peer -> {
+			assertEquals("117hd", peer);
+			references.incrementAndGet();
+			return references::decrementAndGet;
+		});
 		var listener = eventBus.register(PluginMessage.class, message -> {
 			if (message.getName().equals("result:pingAsync")) {
 				assertEquals(1, references.get());
 				assertSame(values, payload(message).get("values"));
+				assertEquals("borrow", message.getData().get("ownership"));
 			}
 		}, 10);
 		try {
@@ -1155,8 +1206,12 @@ public class HdApiTest {
 	public void asyncPingReleasesInputsAfterRestartWithoutReplying() {
 		var references = new java.util.concurrent.atomic.AtomicInteger();
 		var envelope = new HashMap<>(request(from("a"), "command:pingAsync:1", Map.of()).getData());
-		envelope.put("retain", (Runnable) references::incrementAndGet);
-		envelope.put("release", (Runnable) references::decrementAndGet);
+		envelope.put("ownership", "borrow");
+		envelope.put("retain", (java.util.function.Function<String, Runnable>) peer -> {
+			assertEquals("117hd", peer);
+			references.incrementAndGet();
+			return references::decrementAndGet;
+		});
 		eventBus.post(new PluginMessage(HdApi.NAMESPACE, "command:pingAsync", envelope));
 		assertEquals(1, references.get());
 		api.shutDown();
@@ -1174,8 +1229,11 @@ public class HdApiTest {
 		var retains = new java.util.concurrent.atomic.AtomicInteger();
 		var releases = new java.util.concurrent.atomic.AtomicInteger();
 		var envelope = new HashMap<>(request(from("a"), "command:pingAsync:1", Map.of()).getData());
-		envelope.put("retain", (Runnable) retains::incrementAndGet);
-		envelope.put("release", (Runnable) releases::incrementAndGet);
+		envelope.put("ownership", "borrow");
+		envelope.put("retain", (java.util.function.Function<String, Runnable>) peer -> {
+			retains.incrementAndGet();
+			return releases::incrementAndGet;
+		});
 		eventBus.post(new PluginMessage(HdApi.NAMESPACE, "command:pingAsync", envelope));
 		assertEquals(1, retains.get());
 		assertEquals(1, releases.get());
@@ -1187,8 +1245,8 @@ public class HdApiTest {
 		api.pingIsAsync = true;
 		var releases = new java.util.concurrent.atomic.AtomicInteger();
 		var envelope = new HashMap<>(request(from("a"), "command:ping:1", Map.of("later", true)).getData());
-		envelope.put("retain", (Runnable) () -> {});
-		envelope.put("release", (Runnable) releases::incrementAndGet);
+		envelope.put("ownership", "borrow");
+		envelope.put("retain", (java.util.function.Function<String, Runnable>) peer -> releases::incrementAndGet);
 		eventBus.post(new PluginMessage(HdApi.NAMESPACE, "command:ping", envelope));
 		api.pending.get(0).completeExceptionally(new IllegalArgumentException("invalid"));
 		assertEquals(1, releases.get());
@@ -1268,8 +1326,11 @@ public class HdApiTest {
 		inbox.messages.clear();
 		var retained = new java.util.concurrent.atomic.AtomicInteger();
 		var envelope = new HashMap<>(request(from("a"), "command:ping:overflow", Map.of("later", true)).getData());
-		envelope.put("retain", (Runnable) retained::incrementAndGet);
-		envelope.put("release", (Runnable) () -> {});
+		envelope.put("ownership", "borrow");
+		envelope.put("retain", (java.util.function.Function<String, Runnable>) peer -> {
+			retained.incrementAndGet();
+			return () -> {};
+		});
 		eventBus.post(new PluginMessage(HdApi.NAMESPACE, "command:ping", envelope));
 		assertEquals("error:busy:overflow", messageName(inbox.only()));
 		assertEquals(0, retained.get());

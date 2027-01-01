@@ -267,6 +267,7 @@ public class HdApi {
 			envelope.put("id", null);
 			envelope.put("data", null);
 			envelope.put("retain", null);
+			envelope.put("ownership", null);
 			message = new PluginMessage(NAMESPACE, name, Collections.unmodifiableMap(envelope));
 		}
 
@@ -531,23 +532,45 @@ public class HdApi {
 		Runnable release = null;
 		boolean reserved = false;
 		try {
-			Runnable retain = argument(envelope, "retain", Runnable.class, true);
-			Runnable onRelease = argument(envelope, "release", Runnable.class, true);
-			if ((retain == null) != (onRelease == null))
-				throw new IllegalArgumentException("Supply both retain and release, or neither");
+			String inputOwnership = argument(envelope, "ownership", String.class, true);
+			if (inputOwnership == null)
+				inputOwnership = "copy";
+			if (!inputOwnership.equals("copy") && !inputOwnership.equals("transfer") && !inputOwnership.equals("borrow"))
+				throw new IllegalArgumentException("Expected ownership to be copy, transfer or borrow");
+			if (envelope.containsKey("release"))
+				throw new IllegalArgumentException("Use ownership=borrow with a retain function returning a release callback");
+			@SuppressWarnings("unchecked")
+			Function<String, Runnable> retainInputs = argument(envelope, "retain", Function.class, true);
+			if (inputOwnership.equals("borrow") != (retainInputs != null))
+				throw new IllegalArgumentException("ownership=borrow requires retain; other ownership modes must omit it");
+			if (inputOwnership.equals("transfer") && BROADCAST.equals(envelope.get("target")))
+				throw new IllegalArgumentException("Transferred data requires a single recipient");
 			if (isAsync(command)) {
 				if (!reserveAsync(sender)) {
 					fail(sender, Error.busy, id, command.requestName, "Too many outstanding async requests or retained results");
 					return;
 				}
 				reserved = true;
-				if (retain != null) {
-					retain.run();
-					release = onRelease;
+				// These fields describe ownership of the incoming command's data, not its result.
+				Map<String, Object> inputs;
+				switch (inputOwnership) {
+					case "copy":
+						inputs = ApiData.copy(data);
+						break;
+					case "transfer":
+						inputs = data;
+						break;
+					case "borrow":
+						release = retainInputs.apply(SELF);
+						if (release == null)
+							throw new IllegalArgumentException("retain must acquire the data and return a release callback");
+						inputs = data;
+						break;
+					default:
+						throw new IllegalStateException("Unhandled ownership: " + inputOwnership);
 				}
-				// Only the map is copied. A lease protects mutable values until reply dispatch has finished.
 				Runnable completionRelease = release;
-				executeAsync(sender, command, new HashMap<>(data)).whenComplete((value, ex) -> {
+				executeAsync(sender, command, inputs).whenComplete((value, ex) -> {
 					boolean admitted = enter(session);
 					boolean delivered = false;
 					try {
@@ -577,8 +600,8 @@ public class HdApi {
 				release = null; // Completion now owns the lease, including when it ran inline.
 				reserved = false;
 			} else {
-				if (retain != null)
-					throw new IllegalArgumentException("retain/release are only supported for asynchronous commands");
+				if (!inputOwnership.equals("copy"))
+					throw new IllegalArgumentException("Explicit input ownership is currently supported for async commands only");
 				Map<String, Object> value = execute(sender, command, data);
 				complete(sender, command, id, value, null);
 			}
@@ -758,6 +781,7 @@ public class HdApi {
 		message.envelope.put("id", id);
 		message.envelope.put("data", data);
 		message.envelope.put("retain", command == null ? null : message);
+		message.envelope.put("ownership", command == null ? "copy" : "borrow");
 		message.sender = target;
 		message.command = command;
 		message.id = id;
@@ -776,6 +800,7 @@ public class HdApi {
 				message.envelope.put("id", null);
 				message.envelope.put("data", null);
 				message.envelope.put("retain", null);
+				message.envelope.put("ownership", null);
 				message.deliveringThread = null;
 				message.sender = null;
 				message.command = null;

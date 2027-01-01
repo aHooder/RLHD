@@ -13,8 +13,8 @@ identities. Commands and their implementation remain experimental.
 | `target` | Recipient ID, or `*` for broadcast. Omitted means HD. |
 | `id` | Optional nonempty String, Integer, or Long; mandatory for async commands. Replies echo it. |
 | `data` | Optional `Map<String, Object>` containing arguments or results. |
-| `retain`, `release` | Optional paired `Runnable`s on async requests; see ownership below. |
-| `retain` on async results | `Function<String, Runnable>` acquiring a result lease for a peer ID. |
+| `ownership` | Lifetime contract for this envelope’s `data`: `copy` (default), `transfer`, or `borrow`. |
+| `retain` | Required with `borrow`: `Function<String, Runnable>` acquiring a lease for the given peer ID and returning its release callback. |
 
 ```java
 eventBus.post(new PluginMessage("117hd:v1", "command:ping",
@@ -99,18 +99,37 @@ No API lock is held while notifying listeners.
 
 ## Ownership and async cleanup
 
-Synchronous inputs are borrowed during execution unless the command explicitly
-retains resources. Async commands snapshot the argument map, not its referenced
-objects. Without ownership callbacks, async values must be immutable or independently
-owned by the receiver.
+The contract describes the **incoming data**, whether this is a command or a
+result. It does not request a particular ownership mode for the eventual reply.
+Access during synchronous delivery needs no copy. To keep data beyond delivery:
 
-For borrowed mutable inputs, provide paired `retain` and `release` Runnables in the
-request envelope. HD calls retain before scheduling and release after its last
-access, including failure, stale completion, and dispatch of an echoed result.
-Retain must either succeed or throw without acquiring ownership. Callbacks must
-be thread-safe, nonblocking, and safe after plugin shutdown. The caller keeps its
-own reference until `post` returns, so broadcasts and a stopped HD are safe: each
-accepting recipient acquires its own reference, and a stopped recipient acquires none.
+- `copy` (default): the recipient must copy it before returning. HD copies async
+  input maps, lists and arrays recursively, preserving shared references and cycles.
+  Strings, boxed primitives and `Color` are immutable and shared. Unsupported
+  objects fail with a protocol error rather than silently sharing mutable state.
+- `transfer`: the recipient can use the data directly. The sender relinquishes
+  the entire data graph, including its outer map, and must not mutate or reuse it.
+  This requires a single target; broadcasts are rejected. This is not an acceptance
+  acknowledgement: a stopped or rejecting recipient may simply discard the data.
+  Native resources still require a command-specific disposal contract.
+- `borrow`: the recipient calls `retain.apply(itsPeerId)` during delivery, before
+  scheduling work, and later invokes the returned `Runnable` after its last access.
+  The sender keeps the entire data graph stable until all borrowers release it.
+  No copy is made, including of the outer map.
+
+The same borrow callback shape is used in both directions. For a request, the peer
+provides it and HD acquires using `117hd`. For an async result, HD provides it and
+the receiving peer acquires using its own ID. There is no separate `release` field.
+Retain must either succeed and return a non-null release callback, or throw without
+acquiring ownership. Callbacks must be thread-safe, nonblocking, and safe after
+plugin shutdown. The sender keeps its own reference until `post` returns, so each
+accepting broadcast recipient can acquire its own lease; a stopped recipient acquires none.
+
+Currently explicit input ownership applies to async commands. Synchronous commands
+use inputs during execution without copying; the existing model commands have
+separate resource registration semantics. Extending those commands to retain new
+mutable data requires a command-specific copy/lifetime implementation, not a generic
+copy of a RuneLite model. Explicit transfer/borrow on sync commands is rejected.
 
 Internal async implementations return `AsyncResult(data, cleanup)`. Cleanup runs
 automatically after dispatch, or without dispatch when a result is stale. If a
@@ -169,7 +188,7 @@ callers should discard queued old requests where that would be inappropriate.
 Outgoing messages use bounded thread-local pools per fixed message name. Nested
 dispatch borrows a different envelope. That envelope also provides the retain
 dispatcher; no result lease, peer map, or release callback is created unless a peer
-requests retention. Ordinary async execution still allocates its argument snapshot,
+requests retention. Default async execution still allocates its input copy,
 future/completion machinery and result as appropriate.
 
 Release callbacks are pooled separately by peer ID, never reassigned to another
