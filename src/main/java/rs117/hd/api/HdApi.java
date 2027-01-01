@@ -59,7 +59,7 @@ import rs117.hd.scene.PluginAtmosphereRegistry;
  * Synchronous commands run on the posting thread and finish before post returns. Asynchronous commands report
  * completion on the completing thread. A command requiring the client thread should reject other callers or be
  * explicitly asynchronous; implicitly blocking a worker on the client thread can deadlock rendering. Document and
- * assert thread requirements in each implementation. Completion means the command has applied its documented
+ * assert thread requirements on receipt using Command.requiresClientThread. Completion means the command has applied its documented
  * effect, not necessarily that a frame displaying it has rendered. Async commands always return a terminal result
  * or error while their session remains active, even if their result has no fields.
  * Nested calls are allowed. Do not post or wait for callbacks while holding a lock another caller may need.
@@ -83,13 +83,13 @@ import rs117.hd.scene.PluginAtmosphereRegistry;
  * - ping: no parameters. Synchronous, answered with an empty result. Lets a plugin check that 117 HD is running with
  *   this version of the API.
  * - pingAsync: echoes the data map from RuneLite's executor, exercising async completion and input borrowing.
- * - capabilities: no parameters. Synchronous, returns supported command names with async/result flags and event names.
+ * - capabilities: no parameters. Synchronous, returns supported command names with async/result/clientThread flags and event names.
  * - setObjectId: "models" is a {@link Model}[], "objectId" the object ID whose model override they should be drawn
  *   with, or -1 to clear the sender's own assignments. The optional "uvModel" is the same model at rest, with the
- *   same vertices and faces, to generate UVs from. Synchronous, no result. See {@link PluginModelRegistry}.
+ *   same vertices and faces, to generate UVs from. Client thread only, synchronous, no result. See {@link PluginModelRegistry}.
  * - setUnlit: "models" is a {@link Model}[], "unlit" a {@link Boolean}: true to draw them in exactly their own colors,
  *   without lighting or shadows, or false to clear the sender's own assignments. Replaces any object ID assigned to
- *   them, and the other way around. Synchronous, no result. See {@link PluginModelRegistry}.
+ *   them, and the other way around. Client thread only, synchronous, no result. See {@link PluginModelRegistry}.
  * - setFog: "depth" is a {@link Number}, the fog depth to raise the area's own to, in the same units as 117 HD's
  *   environments, or -1 to clear the sender's fog. The optional "color" is a {@link Color} to tint the fog with, and
  *   the optional "groundFog" a {@link Number} from 0 to 1, the ground fog opacity to raise the area's own to. Only
@@ -128,13 +128,13 @@ public class HdApi {
 
 	@RequiredArgsConstructor
 	public enum Command {
-		ping(false, true),
-		pingAsync(true, true),
-		capabilities(false, true),
-		setObjectId(false, false),
-		setUnlit(false, false),
-		setFog(false, false),
-		setLight(false, false),
+		ping(false, true, false),
+		pingAsync(true, true, false),
+		capabilities(false, true, false),
+		setObjectId(false, false, true),
+		setUnlit(false, false, true),
+		setFog(false, false, false),
+		setLight(false, false, false),
 		;
 
 		final String requestName = "command:" + name();
@@ -142,6 +142,7 @@ public class HdApi {
 
 		public final boolean isAsync;
 		public final boolean expectsResult;
+		public final boolean requiresClientThread;
 	}
 
 	public enum Error {
@@ -173,6 +174,9 @@ public class HdApi {
 		public final Event event;
 		public final Map<String, Object> data;
 	}
+
+	@Inject
+	private Client client;
 
 	@Inject
 	private EventBus eventBus;
@@ -211,7 +215,10 @@ public class HdApi {
 		var events = new HashSet<String>();
 		for (Command command : Command.values()) {
 			REQUESTS.put(command.requestName, new Request(Type.command, command));
-			commands.put(command.name(), Map.of("async", command.isAsync, "result", command.expectsResult || command.isAsync));
+			commands.put(command.name(), Map.of(
+				"async", command.isAsync,
+				"result", command.expectsResult || command.isAsync,
+				"clientThread", command.requiresClientThread));
 		}
 		for (Event event : Event.values()) {
 			events.add(event.name());
@@ -409,6 +416,7 @@ public class HdApi {
 				break;
 			case command:
 				Command command = (Command) request.operation;
+				assert !command.requiresClientThread || client.isClientThread() : command + " requires the client thread";
 				if (isAsync(command) && id == null) {
 					fail(sender, Error.protocol, null, name, "Asynchronous commands require an id");
 					return;

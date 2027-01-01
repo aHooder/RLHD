@@ -12,6 +12,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.CopyOnWriteArrayList;
+import net.runelite.api.Client;
 import net.runelite.api.Model;
 import net.runelite.client.eventbus.EventBus;
 import net.runelite.client.eventbus.Subscribe;
@@ -106,6 +107,7 @@ public class HdApiTest {
 
 	private final List<Throwable> busErrors = new CopyOnWriteArrayList<>();
 	private EventBus eventBus;
+	private Client client;
 	private ScheduledExecutorService executor;
 	private final List<Runnable> asyncTasks = new CopyOnWriteArrayList<>();
 	private TestHdApi api;
@@ -116,6 +118,8 @@ public class HdApiTest {
 	@Before
 	public void setUp() {
 		eventBus = new EventBus(busErrors::add);
+		client = mock(Client.class);
+		when(client.isClientThread()).thenReturn(true);
 		executor = mock(ScheduledExecutorService.class);
 		org.mockito.Mockito.doAnswer(invocation -> {
 			asyncTasks.add(invocation.getArgument(0));
@@ -123,6 +127,7 @@ public class HdApiTest {
 		}).when(executor).execute(org.mockito.ArgumentMatchers.any(Runnable.class));
 		var injector = Guice.createInjector(binder -> {
 			binder.bind(EventBus.class).toInstance(eventBus);
+			binder.bind(Client.class).toInstance(client);
 			binder.bind(ScheduledExecutorService.class).toInstance(executor);
 		});
 		api = injector.getInstance(TestHdApi.class);
@@ -351,7 +356,7 @@ public class HdApiTest {
 		var reply = inbox.only();
 		assertEquals("result:capabilities:1", messageName(reply));
 		var commands = (Map<?, ?>) payload(reply).get("commands");
-		assertEquals(Map.of("async", false, "result", true), commands.get("ping"));
+		assertEquals(Map.of("async", false, "result", true, "clientThread", false), commands.get("ping"));
 		assertTrue(commands.containsKey("capabilities"));
 		assertEquals(Set.of("startup", "shutdown"), payload(reply).get("events"));
 	}
@@ -1194,6 +1199,17 @@ public class HdApiTest {
 		api.pending.get(0).completeExceptionally(new IllegalArgumentException("invalid"));
 		assertEquals(1, releases.get());
 		assertEquals("error:protocol:1", messageName(inbox.only()));
+	}
+
+	@Test(expected = AssertionError.class)
+	public void modelCommandsAssertClientThreadRequirement() {
+		org.junit.Assume.assumeTrue(HdApi.class.desiredAssertionStatus());
+		when(client.isClientThread()).thenReturn(false);
+		try {
+			api.onPluginMessage(request(from("a"), "command:setUnlit", Map.of("models", new Model[0], "unlit", true)));
+		} finally {
+			when(client.isClientThread()).thenReturn(true);
+		}
 	}
 
 }

@@ -21,6 +21,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import net.runelite.api.Client;
 import net.runelite.api.Model;
 import net.runelite.client.eventbus.EventBus;
 import net.runelite.client.events.PluginMessage;
@@ -63,8 +64,12 @@ public class HdApiThreadingTest {
 	@Before
 	public void setUp() {
 		eventBus = new EventBus(busErrors::add);
+		// These tests exercise transport concurrency with synthetic models, not live client access.
+		Client client = mock(Client.class);
+		org.mockito.Mockito.when(client.isClientThread()).thenReturn(true);
 		var injector = Guice.createInjector(binder -> {
 			binder.bind(EventBus.class).toInstance(eventBus);
+			binder.bind(Client.class).toInstance(client);
 			binder.bind(ScheduledExecutorService.class).toInstance(mock(ScheduledExecutorService.class));
 		});
 		api = injector.getInstance(HdApiTest.TestHdApi.class);
