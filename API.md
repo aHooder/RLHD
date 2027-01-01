@@ -1,0 +1,172 @@
+# 117 HD plugin API — v1 (work in progress)
+
+The transport uses RuneLite's `PluginMessage`, with namespace `117hd:v1` and fixed
+names such as `command:ping`, `result:ping`, `error:protocol`, and `event:startup`.
+This is a trusted, in-process API. Sender IDs are routing labels, not authenticated
+identities. Commands and their implementation remain experimental.
+
+## Envelope
+
+| Field | Meaning |
+| --- | --- |
+| `sender` | Nonempty plugin ID other than `*`. HD uses `117hd`. |
+| `target` | Recipient ID, or `*` for broadcast. Omitted means HD. |
+| `id` | Optional nonempty String, Integer, or Long; mandatory for async commands. Replies echo it. |
+| `data` | Optional `Map<String, Object>` containing arguments or results. |
+| `retain`, `release` | Optional paired `Runnable`s on async requests; see ownership below. |
+| `retain` on async results | `Function<String, Runnable>` acquiring a result lease for a peer ID. |
+
+```java
+eventBus.post(new PluginMessage("117hd:v1", "command:ping",
+    Map.of("sender", "my-plugin", "id", 1L)));
+// result:ping: {sender: "117hd", target: "my-plugin", id: 1L, data: {}}
+```
+
+Envelopes are borrowed until the receiving callback returns. HD reuses outgoing
+messages and exposes their envelopes through read-only maps. Never retain the
+envelope: copy the fields you need. Do not mutate received data. Ignore unknown
+response/envelope fields so compatible additions do not break consumers.
+
+IDs correlate requests; they do not deduplicate execution. Keep IDs unique across
+restarts while old replies could arrive, clear pending requests on shutdown, and
+ignore unmatched replies. Broadcast commands may receive several replies.
+
+Errors are returned even for broadcast commands. The name identifies the category
+(`error:protocol`, `error:exception`, or `error:busy`), and data contains `request`
+(the originating name) and `message` (printable text). Results and errors are
+terminal and never generate another protocol error.
+
+## Commands and replies
+
+Java command declarations use `ASYNC`, `RESULT`, and `CLIENT_THREAD` flags.
+`ASYNC` always produces a completion reply while the session remains active.
+`RESULT` makes a synchronous command reply on success. All commands report errors.
+`CLIENT_THREAD` applies only to synchronous receipt: wrong-thread calls produce
+an error, assert when assertions are enabled, and never execute the command.
+Async implementations own their scheduling; the transport does not block on or
+implicitly dispatch them to the client thread.
+
+| Command | Execution | Successful result |
+| --- | --- | --- |
+| `ping` | Synchronous, any thread | Empty map |
+| `pingAsync` | RuneLite executor | Echo of the input data map |
+| `capabilities` | Synchronous, any thread | Commands, execution/reply flags, events and async limits |
+| `setObjectId` | Synchronous, client thread | None |
+| `setUnlit` | Synchronous, client thread | None |
+| `setFog` | Synchronous, any thread | None |
+| `setLight` | Synchronous, any thread | None |
+
+`setObjectId` takes `models: Model[]`, `objectId: Integer`, and optional
+`uvModel: Model` (a matching model at rest). `objectId: -1` clears the sender's
+assignments. `setUnlit` takes `models` and `unlit: Boolean`; false clears that
+sender's unlit assignment. These two kinds of assignment replace one another.
+
+`setFog` takes `depth: Number` (environment fog units; -1 clears), optional
+`color: java.awt.Color`, `groundFog: Number` in [0, 1], and `fade: Number` in
+[0, 60] seconds. It only adds fog in Dynamic fog mode; the deepest contribution
+wins. Omitted fade uses the usual environment transition length.
+
+`setLight` takes optional `directional` and `ambient` multipliers in [0, 1], each
+defaulting to 1, and the same optional `fade`. Both multipliers at 1 clear the
+sender's contribution. The darkest contribution wins. It applies after night
+adaptation, with or without the cycle enabled.
+
+### Reply policy alternatives
+
+Current behavior preserves cheap fire-and-forget synchronous mutations while
+queries return data. Other possible policies are always acknowledging success
+(simple, but adds a post per mutation), or adding an explicit request-side `reply`
+flag (caller chooses acknowledgments, with more protocol state). Using presence
+of `id` for acknowledgments would conflate correlation of errors with requesting
+success replies. No policy change is made yet.
+
+## Events and subscriptions
+
+`subscribe:<event>` and `unsubscribe:<event>` are idempotent. Subscriptions signal
+demand, not exclusive delivery: an event is broadcast once when anyone wants it.
+Recipients must filter the namespace, sender, target and name. Startup and shutdown
+are unconditional broadcasts. Incoming events remain their original PluginMessage;
+HD does not allocate and post a second wrapper event.
+
+Internal `HdSubscriptionChanged` notifications are synchronous, reusable objects
+with a shared concurrent subscriber set. Internal consumers must not modify it.
+This is a **current-state invalidation**, not an ordered change log. Nested or
+concurrent subscription changes can update the set during a callback; read the
+current state when doing the work, and do not assume iteration is a snapshot.
+No API lock is held while notifying listeners.
+
+## Ownership and async cleanup
+
+Synchronous inputs are borrowed during execution unless the command explicitly
+retains resources. Async commands snapshot the argument map, not its referenced
+objects. Without ownership callbacks, async values must be immutable or independently
+owned by the receiver.
+
+For borrowed mutable inputs, provide paired `retain` and `release` Runnables in the
+request envelope. HD calls retain before scheduling and release after its last
+access, including failure, stale completion, and dispatch of an echoed result.
+Retain must either succeed or throw without acquiring ownership. Callbacks must
+be thread-safe, nonblocking, and safe after plugin shutdown. The caller keeps its
+own reference until `post` returns, so broadcasts and a stopped HD are safe: each
+accepting recipient acquires its own reference, and a stopped recipient acquires none.
+
+Internal async implementations return `AsyncResult(data, cleanup)`. Cleanup runs
+automatically after dispatch, or without dispatch when a result is stale. If a
+recipient needs the result longer:
+
+```java
+@SuppressWarnings("unchecked")
+var retain = (java.util.function.Function<String, Runnable>) message.getData().get("retain");
+Runnable release = retain.apply("my-plugin"); // Call during delivery.
+// Keep the data, not the envelope. Later, after the final access:
+release.run();
+```
+
+Each result allows one lease per peer ID. Repeated retain calls for that peer
+return the same release callback; repeated release calls are harmless and cannot
+release another peer's lease. A peer must coordinate its own consumers before
+releasing. Retention ends when dispatch returns: saved retain functions cannot
+acquire new leases later. These IDs are still trusted labels, not authentication.
+
+An echoed input stays retained until all result leases are released. Cleanup runs
+outside locks, on whichever thread performs the final release. Do not retain raw
+GPU handles that renderer teardown will invalidate. A scene change may logically
+invalidate a result, but must not recycle memory while a peer could be reading it.
+
+There are currently limits of 64 outstanding async requests per sender and 256
+total, including retained results and previous sessions. `capabilities` reports
+these limits. Saturation returns `error:busy` before retaining inputs. These are
+count limits, not memory-size limits; each large-data command needs an allocation
+limit too. The transport does not blindly cancel futures: cancellation does not
+prove a worker stopped reading its inputs. Complete the future only after all
+worker access has stopped. Long-lived scene/frame resources need their own contract.
+
+## Lifecycle and reentrancy
+
+Nested calls are supported. Never wait for callbacks while holding a lock another
+caller needs. There is no global ordering between posting threads. Synchronous
+commands complete on the posting thread; async completion may even happen before
+`post` returns. Completion means the command's documented effect was applied, not
+that a frame displaying it was rendered.
+
+Shutdown stops admission, drains admitted calls, clears API state, then broadcasts
+shutdown. Renderer teardown waits for this without blocking the client thread.
+Restart waits for teardown. Async computations are not included in that drain:
+they must not access live renderer resources in the background. Async commands
+are responsible for safe scheduling and resource lifetimes; their completions
+must not mutate a subsequent session. Stale results are cleaned up without reply.
+
+Subscriptions and resource handles are session-scoped. Recreate them on startup.
+Requests posted after restart belong to the new session even if prepared earlier;
+callers should discard queued old requests where that would be inappropriate.
+
+## Implementation and pooling
+
+Outgoing messages use bounded thread-local pools per fixed message name. Nested
+dispatch borrows a different envelope. Result leases and release callbacks must
+not be recycled: a peer can retain an old callback and call it again much later.
+Reusing that object's identity could release unrelated new data.
+
+The existing ConcurrentPool adds shared locking and renderer-shutdown coupling;
+it offers no clear advantage over these bounded pools. Expensive payload buffers
+may merit pooling within the command that owns them.

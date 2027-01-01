@@ -81,7 +81,6 @@ public class HdApiTest {
 	public static class Inbox {
 		final List<PluginMessage> messages = new CopyOnWriteArrayList<>();
 		final List<HdApi.HdSubscriptionChanged> subscriptionChanges = new CopyOnWriteArrayList<>();
-		final List<HdApi.HdEvent> events = new CopyOnWriteArrayList<>();
 
 		@Subscribe
 		public void onPluginMessage(PluginMessage message) {
@@ -91,12 +90,7 @@ public class HdApiTest {
 
 		@Subscribe
 		public void onHdSubscriptionChanged(HdApi.HdSubscriptionChanged event) {
-			subscriptionChanges.add(event);
-		}
-
-		@Subscribe
-		public void onHdEvent(HdApi.HdEvent event) {
-			events.add(new HdApi.HdEvent(event.senderId, event.event, new HashMap<>(event.data)));
+			subscriptionChanges.add(new HdApi.HdSubscriptionChanged(event.event, Set.copyOf(event.subscribers)));
 		}
 
 		PluginMessage only() {
@@ -456,20 +450,19 @@ public class HdApiTest {
 	}
 
 	@Test
-	public void eventsFromOtherPluginsArePostedInternally() {
-		post(from("a"), "event:startup", Map.of("value", 1));
-		post(from("b") + ":*", "event:shutdown");
-		assertTrue(inbox.messages.isEmpty());
-		assertEquals(2, inbox.events.size());
-		assertEquals("a", inbox.events.get(0).senderId);
-		assertSame(HdApi.Event.startup, inbox.events.get(0).event);
-		assertEquals(1, inbox.events.get(0).data.get("value"));
-		assertEquals("b", inbox.events.get(1).senderId);
-		assertSame(HdApi.Event.shutdown, inbox.events.get(1).event);
-
-		post(from("a"), "event:nonsense");
-		assertEquals("error:protocol", messageName(inbox.only()));
-		assertEquals(2, inbox.events.size());
+	public void incomingEventsAreNotRedispatched() {
+		var received = new java.util.concurrent.atomic.AtomicInteger();
+		var listener = eventBus.register(PluginMessage.class, message -> {
+			if (message.getName().equals("event:startup"))
+				received.incrementAndGet();
+		}, 0);
+		try {
+			post(from("a"), "event:startup", Map.of("value", 1));
+			assertEquals(1, received.get());
+			assertTrue(inbox.messages.isEmpty());
+		} finally {
+			eventBus.unregister(listener);
+		}
 	}
 
 	@Test
@@ -1004,7 +997,7 @@ public class HdApiTest {
 	}
 
 	@Test
-	public void nestedSubscriptionChangesAreDeliveredInOrder() {
+	public void nestedSubscriptionChangesObserveCurrentState() {
 		var listener = eventBus.register(HdApi.HdSubscriptionChanged.class, change -> {
 			if (change.subscribers.equals(Set.of("a")))
 				post(from("b"), "subscribe:startup");
@@ -1012,7 +1005,7 @@ public class HdApiTest {
 		try {
 			post(from("a"), "subscribe:startup");
 			assertEquals(2, inbox.subscriptionChanges.size());
-			assertEquals(Set.of("a"), inbox.subscriptionChanges.get(0).subscribers);
+			assertEquals(Set.of("a", "b"), inbox.subscriptionChanges.get(0).subscribers);
 			assertEquals(Set.of("a", "b"), inbox.subscriptionChanges.get(1).subscribers);
 		} finally {
 			eventBus.unregister(listener);
@@ -1226,11 +1219,14 @@ public class HdApiTest {
 		assertEquals(1, cleaned.get());
 
 		var release = new java.util.concurrent.atomic.AtomicReference<Runnable>();
+		var otherRelease = new java.util.concurrent.atomic.AtomicReference<Runnable>();
 		var listener = eventBus.register(PluginMessage.class, message -> {
 			if (message.getName().equals("result:ping")) {
 				@SuppressWarnings("unchecked")
-				var retain = (java.util.function.Supplier<Runnable>) message.getData().get("retain");
-				release.set(retain.get());
+				var retain = (java.util.function.Function<String, Runnable>) message.getData().get("retain");
+				release.set(retain.apply("a"));
+				assertSame(release.get(), retain.apply("a"));
+				otherRelease.set(retain.apply("b"));
 			}
 		}, 10);
 		try {
@@ -1239,6 +1235,8 @@ public class HdApiTest {
 			assertEquals(1, cleaned.get());
 			release.get().run();
 			release.get().run();
+			assertEquals(1, cleaned.get());
+			otherRelease.get().run();
 			assertEquals(2, cleaned.get());
 		} finally {
 			eventBus.unregister(listener);
@@ -1298,6 +1296,46 @@ public class HdApiTest {
 			api.pending.get(0).complete(new HdApi.AsyncResult(Map.of(), () -> cleaned.set(true)));
 			assertTrue(api.isStopped());
 			assertTrue(cleaned.get());
+		} finally {
+			eventBus.unregister(listener);
+		}
+	}
+
+	@Test
+	public void subscriptionNoticeAndSetAreReused() {
+		var notices = new java.util.ArrayList<HdApi.HdSubscriptionChanged>();
+		var listener = eventBus.register(HdApi.HdSubscriptionChanged.class, notices::add, 0);
+		try {
+			post(from("a"), "subscribe:startup");
+			post(from("a"), "unsubscribe:startup");
+			assertEquals(2, notices.size());
+			assertSame(notices.get(0), notices.get(1));
+			assertTrue(notices.get(0).subscribers.isEmpty());
+		} finally {
+			eventBus.unregister(listener);
+		}
+	}
+
+	@Test
+	public void retainedFunctionCannotAcquireAfterDelivery() {
+		api.pingIsAsync = true;
+		var saved = new java.util.concurrent.atomic.AtomicReference<java.util.function.Function<String, Runnable>>();
+		var listener = eventBus.register(PluginMessage.class, message -> {
+			if (message.getName().equals("result:ping")) {
+				@SuppressWarnings("unchecked")
+				var retain = (java.util.function.Function<String, Runnable>) message.getData().get("retain");
+				saved.set(retain);
+			}
+		}, 0);
+		try {
+			post(from("a"), "command:ping:1", Map.of("later", true));
+			api.pending.get(0).complete(new HdApi.AsyncResult(Map.of(), null));
+			try {
+				saved.get().apply("a");
+				throw new AssertionError("Late retention must not resurrect released data");
+			} catch (IllegalStateException expected) {
+				// The callback is intentionally still reachable, but the result has expired.
+			}
 		} finally {
 			eventBus.unregister(listener);
 		}

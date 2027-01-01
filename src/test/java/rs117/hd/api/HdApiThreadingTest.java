@@ -155,7 +155,7 @@ public class HdApiThreadingTest {
 	}
 
 	@Test
-	public void concurrentSubscriptionChangesAreSeenInTheOrderTheyHappened() throws Exception {
+	public void concurrentSubscriptionChangesExposeCurrentState() throws Exception {
 		int perThread = 500;
 		Map<String, Boolean> finalState = new ConcurrentHashMap<>();
 		runConcurrently(thread -> {
@@ -169,24 +169,15 @@ public class HdApiThreadingTest {
 			finalState.put(sender, subscribed);
 		});
 
-		// Replaying the notices in order must change one subscriber at a time and end at the final state
-		Set<String> replayed = new HashSet<>();
-		for (var change : inbox.subscriptionChanges) {
-			assertSame(HdApi.Event.startup, change.event);
-			Set<String> difference = new HashSet<>(change.subscribers);
-			difference.addAll(replayed);
-			Set<String> common = new HashSet<>(change.subscribers);
-			common.retainAll(replayed);
-			difference.removeAll(common);
-			assertEquals("Notices out of order: " + replayed + " then " + change.subscribers, 1, difference.size());
-			replayed = change.subscribers;
-		}
 		Set<String> expected = new HashSet<>();
 		finalState.forEach((sender, subscribed) -> {
 			if (subscribed)
 				expected.add(sender);
 		});
-		assertEquals(expected, replayed);
+		// A synchronous notice after the writers finish observes their final state.
+		post("probe", "subscribe:startup", Map.of());
+		expected.add("probe");
+		assertEquals(expected, inbox.subscriptionChanges.get(inbox.subscriptionChanges.size() - 1).subscribers);
 		assertEquals(!expected.isEmpty(), api.hasSubscriberFor(HdApi.Event.startup));
 	}
 

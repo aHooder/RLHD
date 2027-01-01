@@ -1,20 +1,19 @@
 package rs117.hd.api;
 
-import com.google.common.collect.HashMultimap;
-import com.google.common.collect.SetMultimap;
 import java.awt.Color;
 import java.util.ArrayDeque;
 import java.util.Collections;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.Supplier;
+import java.util.function.Function;
 import javax.annotation.Nullable;
 import javax.inject.Inject;
 import javax.inject.Singleton;
@@ -27,92 +26,7 @@ import net.runelite.client.events.PluginMessage;
 import rs117.hd.model.PluginModelRegistry;
 import rs117.hd.scene.PluginAtmosphereRegistry;
 
-/**
- * Transport over RuneLite's EventBus. Namespace is always "117hd:v1"; names are fixed, e.g. "command:ping",
- * "result:ping", "subscribe:startup" or "error:protocol". The envelope has these fields:
- * - sender: nonempty plugin ID, other than "*"; IDs are routing labels, not authenticated identities.
- * - target: plugin ID or "*" for broadcast; omitted means 117 HD.
- * - id: optional nonempty String, Integer or Long, echoed in replies. Required for asynchronous commands.
- * - data: optional {@code Map<String, Object>} containing the operation's arguments or result.
- * - retain/release: optional paired Runnables for async input borrowing, described below.
- * Errors, including broadcast-command errors, are returned to the sender. Their data contains "request" (the
- * original message name) and "message" (printable explanation); the error name identifies the error category.
- * Results and errors never elicit errors. Unknown envelope/result fields must be ignored for forward compatibility.
- * <pre>{@code
- * eventBus.post(new PluginMessage("117hd:v1", "command:ping", Map.of("sender", "my-plugin", "id", 1L)));
- * // Response: namespace "117hd:v1", name "result:ping", envelope
- * // {sender: "117hd", target: "my-plugin", id: 1L, data: {}}
- * }</pre>
- * <p>
- * Envelopes and payloads are borrowed until the receiving callback returns. Do not mutate them or retain them:
- * copy what you need before returning. HD pools outgoing envelopes per thread and nesting depth, exposing them
- * through read-only maps. For asynchronous execution HD copies the argument map, not its referenced objects;
- * commands must specify ownership of mutable values such as arrays and models separately. Async mutable inputs may
- * supply retain/release Runnables in the envelope: retain runs synchronously before scheduling, and release runs
- * exactly once after the last access, including reply dispatch, failure, and completion after shutdown. Retain must
- * either succeed or throw without acquiring ownership. Release must be thread-safe and may run on any completing
- * thread, including the posting thread. Both callbacks must be nonblocking. No callback runs under an API lock.
- * Async result envelopes provide a retain Supplier<Runnable>. Call get() during delivery to retain the result;
- * keep and invoke the returned idempotent Runnable when finished. Otherwise results are released automatically
- * after post returns, or without delivery if stale. Input leases also stay alive while an echoed result is retained.
- * Never retain the pooled envelope itself. Retention callbacks must not be called after delivery without an
- * existing lease. Scene invalidation can invalidate contents logically, but cannot safely recycle borrowed memory.
- * The caller keeps its own reference until post returns. Each receiving peer acquires its own reference, so this
- * also works for broadcasts and when HD is stopped (no acquisition). The owner can recycle data at reference count
- * zero; it must not mutate data while any borrower holds a reference. Async calls without callbacks require
- * immutable or independently owned values. A timeout/shutdown alone does not release a running reader's lease.
- * Async admission is bounded globally and per sender, including retained results and previous sessions. On
- * saturation, error:busy is returned before inputs are retained. Discovery reports the limits. These bound counts,
- * not bytes: commands returning large data must also bound their individual allocation sizes.
- * Future async implementations must complete their future only after workers stop accessing inputs: cancelling a
- * CompletableFuture alone does not stop its worker. Long-lived scene/frame resources need a separate contract.
- * <p>
- * Synchronous commands run on the posting thread and finish before post returns. Asynchronous commands report
- * completion on the completing thread. A command requiring the client thread should reject other callers or be
- * explicitly asynchronous; implicitly blocking a worker on the client thread can deadlock rendering. Document and
- * assert thread requirements on receipt using Command.requiresClientThread. Completion means the command has applied its documented
- * effect, not necessarily that a frame displaying it has rendered. Async commands always return a terminal result
- * or error while their session remains active, even if their result has no fields.
- * Nested calls are allowed. Do not post or wait for callbacks while holding a lock another caller may need.
- * Concurrent posting threads have no global delivery order; callbacks must not wait for a later client frame.
- * Request IDs should be unique across restarts while old replies can still arrive. Clear pending requests on
- * shutdown and ignore unmatched replies. IDs correlate requests; they do not deduplicate repeated commands.
- * Broadcast requests can produce multiple replies, one per recipient. HD suppresses asynchronous replies from an
- * earlier HD session. Shutdown stops admission immediately, then clears state and emits shutdown after admitted
- * calls return. Restart waits for that drain without blocking a calling thread. Already admitted callbacks may
- * finish before the shutdown event. Async workers must only compute results using owned/borrowed inputs, not mutate
- * live API/renderer state; applying a result must happen inside the session admission in its completion handler. Requests posted after restart belong to the new session, even if prepared
- * earlier: callers must discard queued requests on shutdown when that would be inappropriate.
- * <p>
- * Startup and shutdown events are broadcast unconditionally. Other sendEvent calls broadcast once if anyone is
- * subscribed. Subscriptions indicate demand, not exclusive delivery: recipients must filter broadcast events.
- * Subscribe/unsubscribe are idempotent. Subscriptions and resource handles are session-scoped: resubscribe and
- * recreate resources after startup.
- * Internal HdEvent payloads follow the same borrowed lifetime as PluginMessage payloads.
- * <p>
- * Commands:
- * - ping: no parameters. Synchronous, answered with an empty result. Lets a plugin check that 117 HD is running with
- *   this version of the API.
- * - pingAsync: echoes the data map from RuneLite's executor, exercising async completion and input borrowing.
- * - capabilities: no parameters. Synchronous, returns supported command names with async/result/clientThread flags and event names.
- * - setObjectId: "models" is a {@link Model}[], "objectId" the object ID whose model override they should be drawn
- *   with, or -1 to clear the sender's own assignments. The optional "uvModel" is the same model at rest, with the
- *   same vertices and faces, to generate UVs from. Client thread only, synchronous, no result. See {@link PluginModelRegistry}.
- * - setUnlit: "models" is a {@link Model}[], "unlit" a {@link Boolean}: true to draw them in exactly their own colors,
- *   without lighting or shadows, or false to clear the sender's own assignments. Replaces any object ID assigned to
- *   them, and the other way around. Client thread only, synchronous, no result. See {@link PluginModelRegistry}.
- * - setFog: "depth" is a {@link Number}, the fog depth to raise the area's own to, in the same units as 117 HD's
- *   environments, or -1 to clear the sender's fog. The optional "color" is a {@link Color} to tint the fog with, and
- *   the optional "groundFog" a {@link Number} from 0 to 1, the ground fog opacity to raise the area's own to. Only
- *   applies in the Dynamic fog depth mode, and fades in and out like a change of area: over the optional "fade", a
- *   {@link Number} of seconds from 0 to 60 to fade evenly over, or else the usual length. When several plugins set
- *   fog, the deepest wins. Synchronous, no result. See {@link PluginAtmosphereRegistry}.
- * - setLight: the optional "directional" and "ambient" are {@link Number}s from 0 to 1 which dim the sun and moon's
- *   light and the ambient light, 1 (the default) leaving it unchanged; both at 1 clears the sender's dimming. Applies
- *   with or without the day-night cycle, after night adaptation, and fades like setFog, over the optional "fade".
- *   When several plugins dim the light, the darkest wins. Synchronous, no result.
-
- */
+/** PluginMessage transport for 117 HD. Protocol, ownership and command contracts are documented in API.md. */
 @Slf4j
 @Singleton
 public class HdApi {
@@ -137,24 +51,29 @@ public class HdApi {
 		final String messageName = "event:" + name();
 	}
 
+	private static final int ASYNC = 1;
+	private static final int RESULT = 2;
+	private static final int CLIENT_THREAD = 4;
+
 	@RequiredArgsConstructor
 	public enum Command {
-		ping(false, true, false),
-		pingAsync(true, true, false),
-		capabilities(false, true, false),
-		setObjectId(false, false, true),
-		setUnlit(false, false, true),
-		setFog(false, false, false),
-		setLight(false, false, false),
+		ping(RESULT),
+		pingAsync(ASYNC),
+		capabilities(RESULT),
+		setObjectId(CLIENT_THREAD),
+		setUnlit(CLIENT_THREAD),
+		setFog(0),
+		setLight(0),
 		;
 
 		final String requestName = "command:" + name();
 		final String resultName = "result:" + name();
 
-		public final boolean isAsync;
-		public final boolean expectsResult;
-		// Applies to synchronous receipt only; async implementations own their scheduling.
-		public final boolean requiresClientThread;
+		private final int flags;
+
+		boolean has(int flag) {
+			return (flags & flag) != 0;
+		}
 	}
 
 	public enum Error {
@@ -166,26 +85,12 @@ public class HdApi {
 		final String messageName = "error:" + name();
 	}
 
-	/**
-	 * Posted on the {@link EventBus} whenever an event's subscribers change, so that whatever produces a heavy event
-	 * only does the work while someone is listening. Delivered in mutation order by the current notification
-	 * drainer, outside the subscription lock. Nested/concurrent changes are delivered after the current notification.
-	 */
+	/** Synchronous invalidation notice. The shared concurrent set reflects current state, not a snapshot. */
 	@RequiredArgsConstructor
 	public static final class HdSubscriptionChanged {
 		public final Event event;
-		// A copy of the event's subscriber IDs after the change
+		// Internal readers must not modify this set. Nested notifications may observe newer state.
 		public final Set<String> subscribers;
-	}
-
-	/**
-	 * Posted on the {@link EventBus} when another plugin sends 117 HD an event, on the sender's thread.
-	 */
-	@RequiredArgsConstructor
-	public static final class HdEvent {
-		public final String senderId;
-		public final Event event;
-		public final Map<String, Object> data;
 	}
 
 	@Inject
@@ -203,9 +108,12 @@ public class HdApi {
 	@Inject
 	private PluginAtmosphereRegistry pluginAtmosphere;
 
-	private final SetMultimap<Event, String> subscribers = HashMultimap.create();
-	private final ArrayDeque<HdSubscriptionChanged> subscriptionChanges = new ArrayDeque<>();
-	private boolean notifyingSubscriptions;
+	private final Map<Event, HdSubscriptionChanged> subscriptions = new EnumMap<>(Event.class);
+	{
+		for (Event event : Event.values())
+			subscriptions.put(event, new HdSubscriptionChanged(event, ConcurrentHashMap.newKeySet()));
+	}
+
 	private static final class Session {
 		boolean accepting = true;
 		int calls;
@@ -234,9 +142,9 @@ public class HdApi {
 		for (Command command : Command.values()) {
 			REQUESTS.put(command.requestName, new Request(Type.command, command));
 			commands.put(command.name(), Map.of(
-				"async", command.isAsync,
-				"result", command.expectsResult || command.isAsync,
-				"clientThread", command.requiresClientThread));
+				"async", command.has(ASYNC),
+				"result", command.has(RESULT) || command.has(ASYNC),
+				"clientThread", command.has(CLIENT_THREAD)));
 		}
 		for (Event event : Event.values()) {
 			events.add(event.name());
@@ -248,7 +156,7 @@ public class HdApi {
 			"maxAsyncRequests", MAX_ASYNC_REQUESTS, "maxAsyncRequestsPerSender", MAX_ASYNC_REQUESTS_PER_SENDER);
 	}
 
-	/** Internal result ownership; only JDK Supplier/Runnable interfaces cross the plugin boundary. */
+	/** Internal result ownership; only JDK Function/Runnable interfaces cross the plugin boundary. */
 	@RequiredArgsConstructor
 	static final class AsyncResult {
 		final Map<String, Object> data;
@@ -256,8 +164,10 @@ public class HdApi {
 		final Runnable cleanup;
 	}
 
-	private static final class ResultLease implements Supplier<Runnable> {
-		private final AtomicInteger references = new AtomicInteger(1);
+	private static final class ResultLease implements Function<String, Runnable> {
+		private Map<String, Runnable> peers;
+		private int references = 1;
+		private boolean delivering = true;
 		private Runnable cleanup;
 
 		ResultLease(Runnable cleanup) {
@@ -265,26 +175,40 @@ public class HdApi {
 		}
 
 		@Override
-		public Runnable get() {
-			int count;
-			do {
-				count = references.get();
-				if (count == 0)
-					throw new IllegalStateException("Result has already been released");
-			} while (!references.compareAndSet(count, count + 1));
-			AtomicBoolean released = new AtomicBoolean();
-			return () -> {
-				if (released.compareAndSet(false, true))
-					release();
-			};
+		public synchronized Runnable apply(String peer) {
+			if (!delivering)
+				throw new IllegalStateException("Retain the result during its delivery");
+			if (peer == null || peer.isEmpty() || BROADCAST.equals(peer))
+				throw new IllegalArgumentException("Expected a nonempty peer ID other than '*'");
+			if (peers == null)
+				peers = new HashMap<>();
+			return peers.computeIfAbsent(peer, id -> {
+				references++;
+				AtomicBoolean released = new AtomicBoolean();
+				return () -> {
+					if (released.compareAndSet(false, true))
+						release();
+				};
+			});
 		}
 
-		void release() {
-			if (references.decrementAndGet() == 0) {
-				Runnable action = cleanup;
-				cleanup = null; // A retained release callback must not retain the result after releasing it.
-				action.run();
+		void finishDelivery() {
+			synchronized (this) {
+				delivering = false;
+				peers = null;
 			}
+			release();
+		}
+
+		private void release() {
+			Runnable action;
+			synchronized (this) {
+				if (--references != 0)
+					return;
+				action = cleanup;
+				cleanup = null;
+			}
+			action.run();
 		}
 	}
 
@@ -395,18 +319,14 @@ public class HdApi {
 	}
 
 	private void clear() {
-		synchronized (subscribers) {
-			subscribers.clear();
-			subscriptionChanges.clear();
-		}
+		for (Event event : Event.values())
+			subscriptions.get(event).subscribers.clear();
 		pluginModels.clear();
 		pluginAtmosphere.clear();
 	}
 
 	public boolean hasSubscriberFor(Event event) {
-		synchronized (subscribers) {
-			return subscribers.containsKey(event);
-		}
+		return !subscriptions.get(event).subscribers.isEmpty();
 	}
 
 	/** Broadcast once if any plugin has expressed interest. */
@@ -477,11 +397,11 @@ public class HdApi {
 				setSubscribed(sender, (Event) request.operation, request.type == Type.subscribe);
 				break;
 			case event:
-				eventBus.post(new HdEvent(sender, (Event) request.operation, data));
+				// Interested managers subscribe to the original PluginMessage; do not duplicate dispatch.
 				break;
 			case command:
 				Command command = (Command) request.operation;
-				if (!isAsync(command) && command.requiresClientThread && !client.isClientThread()) {
+				if (!isAsync(command) && command.has(CLIENT_THREAD) && !client.isClientThread()) {
 					fail(sender, Error.protocol, id, name, command + " requires the client thread");
 					assert false : command + " requires the client thread";
 					return;
@@ -498,33 +418,10 @@ public class HdApi {
 	}
 
 	private void setSubscribed(String sender, Event event, boolean subscribe) {
-		synchronized (subscribers) {
-			boolean changed = subscribe ? subscribers.put(event, sender) : subscribers.remove(event, sender);
-			if (!changed)
-				return;
-			subscriptionChanges.addLast(new HdSubscriptionChanged(event, Set.copyOf(subscribers.get(event))));
-			if (notifyingSubscriptions)
-				return;
-			notifyingSubscriptions = true;
-		}
-		try {
-			while (true) {
-				HdSubscriptionChanged change;
-				synchronized (subscribers) {
-					change = subscriptionChanges.pollFirst();
-					if (change == null) {
-						notifyingSubscriptions = false;
-						return;
-					}
-				}
-				eventBus.post(change);
-			}
-		} catch (Throwable ex) {
-			synchronized (subscribers) {
-				notifyingSubscriptions = false;
-			}
-			throw ex;
-		}
+		HdSubscriptionChanged change = subscriptions.get(event);
+		boolean changed = subscribe ? change.subscribers.add(sender) : change.subscribers.remove(sender);
+		if (changed)
+			eventBus.post(change);
 	}
 
 	private void run(Session requestSession, String sender, Command command, @Nullable Object id,
@@ -576,7 +473,7 @@ public class HdApi {
 						log.warn("Unable to deliver API completion for {} from {} (id={})", command, sender, id, failure);
 					} finally {
 						try {
-							lease.release();
+							lease.finishDelivery();
 						} finally {
 							if (admitted)
 								leave(requestSession);
@@ -645,7 +542,7 @@ public class HdApi {
 		} else if (ex != null) {
 			log.debug("API command {} from {} failed", command, sender, ex);
 			fail(sender, Error.exception, id, command.requestName, command + ": " + ex);
-		} else if (command.expectsResult || isAsync(command)) {
+		} else if (command.has(RESULT) || isAsync(command)) {
 			send(sender, command.resultName, id, value == null ? Map.of() : value);
 		}
 	}
@@ -660,7 +557,7 @@ public class HdApi {
 	 * Whether the command's result may only be ready after its message's post returns.
 	 */
 	boolean isAsync(Command command) {
-		return command.isAsync;
+		return command.has(ASYNC);
 	}
 
 	/**
@@ -736,7 +633,7 @@ public class HdApi {
 	}
 
 	private void send(String target, String name, @Nullable Object id, Map<String, Object> data,
-		@Nullable Supplier<Runnable> retain) {
+		@Nullable Function<String, Runnable> retain) {
 		var pools = outbound.get();
 		var pool = pools.get(name);
 		if (pool == null) {
