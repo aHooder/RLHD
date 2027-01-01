@@ -513,7 +513,7 @@ public class HdApi {
 					fail(sender, Error.protocol, null, name, "Asynchronous commands require an id to associate with the response");
 					return;
 				}
-				run(requestSession, sender, command, id, data, envelope);
+				handleCommand(requestSession, sender, command, id, data, envelope);
 				break;
 			default:
 				throw new IllegalStateException("Unsupported request type: " + request.type);
@@ -527,7 +527,7 @@ public class HdApi {
 			eventBus.post(change);
 	}
 
-	private void run(
+	private void handleCommand(
 		Session session,
 		String sender,
 		Command command,
@@ -551,33 +551,34 @@ public class HdApi {
 					release = retained.release;
 				}
 				Runnable completionRelease = release;
-				executeAsync(sender, command, inputs).whenComplete((value, ex) -> {
-					boolean admitted = enter(session);
-					boolean delivered = false;
-					try {
-						if (admitted) {
-							if (ex == null) {
-								delivered = true; // send owns cleanup even if a listener throws.
-								send(
-									sender, command.resultName, id, value == null ? Map.of() : value.data,
-									command, value, completionRelease
-								);
-							} else {
-								complete(sender, command, id, null, ex);
+				executeAsync(sender, command, inputs)
+					.whenComplete((value, ex) -> {
+						boolean admitted = enter(session);
+						boolean delivered = false;
+						try {
+							if (admitted) {
+								if (ex == null) {
+									delivered = true; // send owns cleanup even if a listener throws.
+									send(
+										sender, command.resultName, id, value == null ? Map.of() : value.data,
+										command, value, completionRelease
+									);
+								} else {
+									complete(sender, command, id, null, ex);
+								}
+							}
+						} catch (Exception failure) {
+							log.warn("Unable to deliver API completion for {} from {} (id={})", command, sender, id, failure);
+						} finally {
+							try {
+								if (!delivered)
+									cleanupResult(sender, command, id, value, completionRelease);
+							} finally {
+								if (admitted)
+									leave(session);
 							}
 						}
-					} catch (Exception failure) {
-						log.warn("Unable to deliver API completion for {} from {} (id={})", command, sender, id, failure);
-					} finally {
-						try {
-							if (!delivered)
-								cleanupResult(sender, command, id, value, completionRelease);
-						} finally {
-							if (admitted)
-								leave(session);
-						}
-					}
-				});
+					});
 				release = null; // Completion now owns the lease, including when it ran inline.
 				reserved = false;
 			} else {
@@ -613,7 +614,7 @@ public class HdApi {
 			throw new IllegalArgumentException("Use ownership=borrow with a retain function returning a release callback");
 		@SuppressWarnings("unchecked")
 		Function<String, Runnable> retainInputs = argument(envelope, "retain", Function.class, true);
-		if (inputOwnership.equals("borrow") != (retainInputs != null))
+		if (inputOwnership.equals("borrow") == (retainInputs == null))
 			throw new IllegalArgumentException("ownership=borrow requires retain; other ownership modes must omit it");
 		Object target = envelope.get("target");
 		if (inputOwnership.equals("transfer") && target != null && !SELF.equals(target))
@@ -711,7 +712,9 @@ public class HdApi {
 		return command.isAsync;
 	}
 
-	/** Without this flag, executeAsync must finish reading inputs before returning its future. */
+	/**
+	 * Without this flag, executeAsync must finish reading inputs before returning its future.
+	 */
 	boolean retainsInputs(Command command) {
 		return command.retainsInputs;
 	}
