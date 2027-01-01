@@ -1257,4 +1257,30 @@ public class HdApiTest {
 		assertTrue(inbox.messages.isEmpty());
 	}
 
+	@Test
+	public void asyncLimitRejectsBeforeRetainingAndSurvivesRestart() {
+		post(from("a"), "command:capabilities");
+		int limit = (Integer) payload(inbox.only()).get("maxAsyncRequestsPerSender");
+		inbox.messages.clear();
+		for (int i = 0; i < limit; i++)
+			post(from("a"), "command:ping:" + i, Map.of("later", true));
+		api.shutDown();
+		api.startUp();
+		inbox.messages.clear();
+		var retained = new java.util.concurrent.atomic.AtomicInteger();
+		var envelope = new HashMap<>(request(from("a"), "command:ping:overflow", Map.of("later", true)).getData());
+		envelope.put("retain", (Runnable) retained::incrementAndGet);
+		envelope.put("release", (Runnable) () -> {});
+		eventBus.post(new PluginMessage(HdApi.NAMESPACE, "command:ping", envelope));
+		assertEquals("error:busy:overflow", messageName(inbox.only()));
+		assertEquals(0, retained.get());
+		api.pending.get(0).complete(new HdApi.AsyncResult(Map.of(), null));
+		inbox.messages.clear();
+		eventBus.post(new PluginMessage(HdApi.NAMESPACE, "command:ping", envelope));
+		assertEquals(1, retained.get());
+		assertTrue(inbox.messages.isEmpty());
+		for (var pending : api.pending)
+			pending.complete(new HdApi.AsyncResult(Map.of(), null));
+	}
+
 }

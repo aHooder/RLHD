@@ -214,7 +214,7 @@ public class HdApiThreadingTest {
 
 	@Test
 	public void asynchronousResultsCompletedOnManyThreadsAreEachSentOnce() throws Exception {
-		int count = 2000;
+		int count = 200;
 		for (int i = 0; i < count; i++)
 			post("p" + i % 5, "command:ping:" + i, Map.of("later", true));
 		assertTrue(inbox.messages.isEmpty());
@@ -256,7 +256,7 @@ public class HdApiThreadingTest {
 
 	@Test
 	public void asynchronousResultsCanCompleteWhileCommandsArrive() throws Exception {
-		int perThread = 300;
+		int perThread = 50;
 		runConcurrently(thread -> {
 			for (int i = 0; i < perThread; i++) {
 				if (thread % 2 == 0) {

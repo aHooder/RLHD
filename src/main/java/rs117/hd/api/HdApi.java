@@ -61,6 +61,9 @@ import rs117.hd.scene.PluginAtmosphereRegistry;
  * also works for broadcasts and when HD is stopped (no acquisition). The owner can recycle data at reference count
  * zero; it must not mutate data while any borrower holds a reference. Async calls without callbacks require
  * immutable or independently owned values. A timeout/shutdown alone does not release a running reader's lease.
+ * Async admission is bounded globally and per sender, including retained results and previous sessions. On
+ * saturation, error:busy is returned before inputs are retained. Discovery reports the limits. These bound counts,
+ * not bytes: commands returning large data must also bound their individual allocation sizes.
  * Future async implementations must complete their future only after workers stop accessing inputs: cancelling a
  * CompletableFuture alone does not stop its worker. Long-lived scene/frame resources need a separate contract.
  * <p>
@@ -157,6 +160,7 @@ public class HdApi {
 	public enum Error {
 		protocol,
 		exception,
+		busy,
 		;
 
 		final String messageName = "error:" + name();
@@ -210,6 +214,11 @@ public class HdApi {
 	private final Object lifecycle = new Object();
 	private volatile Session session;
 	private boolean restartRequested;
+	// Include retained results and previous sessions: restarting must not bypass these limits.
+	private static final int MAX_ASYNC_REQUESTS = 256;
+	private static final int MAX_ASYNC_REQUESTS_PER_SENDER = 64;
+	private final Map<String, Integer> asyncRequestsBySender = new HashMap<>();
+	private int asyncRequests;
 
 	@RequiredArgsConstructor
 	private static final class Request {
@@ -235,7 +244,8 @@ public class HdApi {
 			REQUESTS.put("unsubscribe:" + event.name(), new Request(Type.unsubscribe, event));
 			REQUESTS.put(event.messageName, new Request(Type.event, event));
 		}
-		CAPABILITIES = Map.of("commands", Map.copyOf(commands), "events", Set.copyOf(events));
+		CAPABILITIES = Map.of("commands", Map.copyOf(commands), "events", Set.copyOf(events),
+			"maxAsyncRequests", MAX_ASYNC_REQUESTS, "maxAsyncRequestsPerSender", MAX_ASYNC_REQUESTS_PER_SENDER);
 	}
 
 	/** Internal result ownership; only JDK Supplier/Runnable interfaces cross the plugin boundary. */
@@ -520,12 +530,18 @@ public class HdApi {
 	private void run(Session requestSession, String sender, Command command, @Nullable Object id,
 		Map<String, Object> data, Map<String, Object> envelope) {
 		Runnable release = null;
+		boolean reserved = false;
 		try {
 			Runnable retain = argument(envelope, "retain", Runnable.class, true);
 			Runnable onRelease = argument(envelope, "release", Runnable.class, true);
 			if ((retain == null) != (onRelease == null))
 				throw new IllegalArgumentException("Supply both retain and release, or neither");
 			if (isAsync(command)) {
+				if (!reserveAsync(sender)) {
+					fail(sender, Error.busy, id, command.requestName, "Too many outstanding async requests or retained results");
+					return;
+				}
+				reserved = true;
 				if (retain != null) {
 					retain.run();
 					release = onRelease;
@@ -540,7 +556,11 @@ public class HdApi {
 						} catch (Exception failure) {
 							log.warn("Unable to release API result for {} from {} (id={})", command, sender, id, failure);
 						} finally {
-							releaseInputs(sender, command, id, completionRelease);
+							try {
+								releaseInputs(sender, command, id, completionRelease);
+							} finally {
+								finishAsync(sender);
+							}
 						}
 					});
 					try {
@@ -562,6 +582,7 @@ public class HdApi {
 					}
 				});
 				release = null; // Completion now owns the lease, including when it ran inline.
+				reserved = false;
 			} else {
 				if (retain != null)
 					throw new IllegalArgumentException("retain/release are only supported for asynchronous commands");
@@ -572,7 +593,35 @@ public class HdApi {
 			complete(sender, command, id, null, ex);
 		} finally {
 			// Covers executor rejection and any other failure before completion takes ownership.
-			releaseInputs(sender, command, id, release);
+			try {
+				releaseInputs(sender, command, id, release);
+			} finally {
+				if (reserved)
+					finishAsync(sender);
+			}
+		}
+	}
+
+	private boolean reserveAsync(String sender) {
+		synchronized (lifecycle) {
+			int count = asyncRequestsBySender.getOrDefault(sender, 0);
+			if (asyncRequests >= MAX_ASYNC_REQUESTS || count >= MAX_ASYNC_REQUESTS_PER_SENDER)
+				return false;
+			asyncRequests++;
+			asyncRequestsBySender.put(sender, count + 1);
+			return true;
+		}
+	}
+
+	private void finishAsync(String sender) {
+		synchronized (lifecycle) {
+			int count = asyncRequestsBySender.get(sender);
+			if (count == 1) {
+				asyncRequestsBySender.remove(sender);
+			} else {
+				asyncRequestsBySender.put(sender, count - 1);
+			}
+			asyncRequests--;
 		}
 	}
 
