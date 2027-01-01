@@ -51,20 +51,20 @@ public class HdApi {
 		final String messageName = "event:" + name();
 	}
 
-	private static final int ASYNC = 1;
-	private static final int RESULT = 2;
-	private static final int CLIENT_THREAD = 4;
-
 	@RequiredArgsConstructor
 	public enum Command {
-		ping(RESULT),
-		pingAsync(ASYNC),
-		capabilities(RESULT),
-		setObjectId(CLIENT_THREAD),
-		setUnlit(CLIENT_THREAD),
+		ping(Command.RESULT),
+		pingAsync(Command.ASYNC),
+		capabilities(Command.RESULT),
+		setObjectId(Command.CLIENT_THREAD),
+		setUnlit(Command.CLIENT_THREAD),
 		setFog(0),
 		setLight(0),
 		;
+
+		private static final int ASYNC = 1;
+		private static final int RESULT = 2;
+		private static final int CLIENT_THREAD = 4;
 
 		final String requestName = "command:" + name();
 		final String resultName = "result:" + name();
@@ -142,9 +142,9 @@ public class HdApi {
 		for (Command command : Command.values()) {
 			REQUESTS.put(command.requestName, new Request(Type.command, command));
 			commands.put(command.name(), Map.of(
-				"async", command.has(ASYNC),
-				"result", command.has(RESULT) || command.has(ASYNC),
-				"clientThread", command.has(CLIENT_THREAD)));
+				"async", command.has(Command.ASYNC),
+				"result", command.has(Command.RESULT) || command.has(Command.ASYNC),
+				"clientThread", command.has(Command.CLIENT_THREAD)));
 		}
 		for (Event event : Event.values()) {
 			events.add(event.name());
@@ -401,7 +401,7 @@ public class HdApi {
 				break;
 			case command:
 				Command command = (Command) request.operation;
-				if (!isAsync(command) && command.has(CLIENT_THREAD) && !client.isClientThread()) {
+				if (!isAsync(command) && command.has(Command.CLIENT_THREAD) && !client.isClientThread()) {
 					fail(sender, Error.protocol, id, name, command + " requires the client thread");
 					assert false : command + " requires the client thread";
 					return;
@@ -542,7 +542,7 @@ public class HdApi {
 		} else if (ex != null) {
 			log.debug("API command {} from {} failed", command, sender, ex);
 			fail(sender, Error.exception, id, command.requestName, command + ": " + ex);
-		} else if (command.has(RESULT) || isAsync(command)) {
+		} else if (command.has(Command.RESULT) || isAsync(command)) {
 			send(sender, command.resultName, id, value == null ? Map.of() : value);
 		}
 	}
@@ -557,7 +557,7 @@ public class HdApi {
 	 * Whether the command's result may only be ready after its message's post returns.
 	 */
 	boolean isAsync(Command command) {
-		return command.has(ASYNC);
+		return command.has(Command.ASYNC);
 	}
 
 	/**
