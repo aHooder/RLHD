@@ -326,6 +326,7 @@ public class HdApiTest {
 	public void errorKeepsTheMessageId() {
 		post(from("a"), "command:nonsense:7");
 		assertEquals("error:protocol:7", messageName(inbox.only()));
+		assertEquals("command:nonsense", payload(inbox.only()).get("request"));
 	}
 
 	@Test

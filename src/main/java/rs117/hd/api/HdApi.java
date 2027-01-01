@@ -226,23 +226,23 @@ public class HdApi {
 			return;
 		Object id = envelope.get("id");
 		if (!(senderValue instanceof String) || ((String) senderValue).isEmpty() || BROADCAST.equals(senderValue)) {
-			fail(BROADCAST, Error.protocol, null, "Expected a nonempty sender ID other than '*'");
+			fail(BROADCAST, Error.protocol, null, name, "Expected a nonempty sender ID other than '*'");
 			return;
 		}
 		String sender = (String) senderValue;
 		if (id != null && !(id instanceof Integer) && !(id instanceof Long) &&
 			(!(id instanceof String) || ((String) id).isEmpty())) {
-			fail(sender, Error.protocol, null, "Expected id to be a nonempty String, Integer or Long");
+			fail(sender, Error.protocol, null, name, "Expected id to be a nonempty String, Integer or Long");
 			return;
 		}
 		Request request = REQUESTS.get(name);
 		if (request == null) {
-			fail(sender, Error.protocol, id, "Unknown request: " + name);
+			fail(sender, Error.protocol, id, name, "Unknown request: " + name);
 			return;
 		}
 		Object payload = envelope.get("data");
 		if (payload != null && !(payload instanceof Map)) {
-			fail(sender, Error.protocol, id, "Expected data to be a Map<String, Object>");
+			fail(sender, Error.protocol, id, name, "Expected data to be a Map<String, Object>");
 			return;
 		}
 		@SuppressWarnings("unchecked")
@@ -258,7 +258,7 @@ public class HdApi {
 			case command:
 				Command command = (Command) request.operation;
 				if (isAsync(command) && id == null) {
-					fail(sender, Error.protocol, null, "Asynchronous commands require an id");
+					fail(sender, Error.protocol, null, name, "Asynchronous commands require an id");
 					return;
 				}
 				run(requestSession, sender, command, id, data);
@@ -321,10 +321,10 @@ public class HdApi {
 		if (ex instanceof CompletionException && ex.getCause() != null)
 			ex = ex.getCause();
 		if (ex instanceof IllegalArgumentException) {
-			fail(sender, Error.protocol, id, command + ": " + ex.getMessage());
+			fail(sender, Error.protocol, id, command.requestName, command + ": " + ex.getMessage());
 		} else if (ex != null) {
 			log.debug("API command {} from {} failed", command, sender, ex);
-			fail(sender, Error.exception, id, command + ": " + ex);
+			fail(sender, Error.exception, id, command.requestName, command + ": " + ex);
 		} else if (command.expectsResult || isAsync(command)) {
 			send(sender, command.resultName, id, value == null ? Map.of() : value);
 		}
@@ -408,9 +408,9 @@ public class HdApi {
 		return type.cast(value);
 	}
 
-	private void fail(String target, Error error, @Nullable Object id, String message) {
-		log.debug("API error for {}: {}: {}", target, error, message);
-		send(target, error.messageName, id, Map.of("message", message));
+	private void fail(String target, Error error, @Nullable Object id, String request, String message) {
+		log.debug("API error for {} (request={}, id={}): {}: {}", target, request, id, error, message);
+		send(target, error.messageName, id, Map.of("request", request, "message", message));
 	}
 
 	private void send(String target, String name, @Nullable Object id, Map<String, Object> data) {
