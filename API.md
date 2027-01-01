@@ -38,7 +38,9 @@ terminal and never generate another protocol error.
 
 ## Commands and replies
 
-Java command declarations use `ASYNC`, `RESULT`, and `CLIENT_THREAD` flags.
+Java command declarations use `ASYNC`, `RESULT`, and `CLIENT_THREAD` flags, resolved
+to final booleans once in the constructor. The no-argument constructor selects an
+ordinary synchronous command. `ASYNC` includes the `RESULT` bit.
 `ASYNC` always produces a completion reply while the session remains active.
 `RESULT` makes a synchronous command reply on success. All commands report errors.
 `CLIENT_THREAD` applies only to synchronous receipt: wrong-thread calls produce
