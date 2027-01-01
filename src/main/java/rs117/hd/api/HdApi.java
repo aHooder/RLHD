@@ -546,35 +546,9 @@ public class HdApi {
 				reserved = true;
 				Map<String, Object> inputs = data;
 				if (retainsInputs(command)) {
-					// Only commands retaining incoming data need to acquire ownership before execution.
-					String inputOwnership = argument(envelope, "ownership", String.class, true);
-					if (inputOwnership == null)
-						inputOwnership = "copy";
-					if (!inputOwnership.equals("copy") && !inputOwnership.equals("transfer") && !inputOwnership.equals("borrow"))
-						throw new IllegalArgumentException("Expected ownership to be copy, transfer or borrow");
-					if (envelope.containsKey("release"))
-						throw new IllegalArgumentException("Use ownership=borrow with a retain function returning a release callback");
-					@SuppressWarnings("unchecked")
-					Function<String, Runnable> retainInputs = argument(envelope, "retain", Function.class, true);
-					if (inputOwnership.equals("borrow") != (retainInputs != null))
-						throw new IllegalArgumentException("ownership=borrow requires retain; other ownership modes must omit it");
-					Object target = envelope.get("target");
-					if (inputOwnership.equals("transfer") && target != null && !SELF.equals(target))
-						throw new IllegalArgumentException("Transferred data requires a single recipient");
-					switch (inputOwnership) {
-						case "copy":
-							inputs = ApiData.copy(data);
-							break;
-						case "transfer":
-							break;
-						case "borrow":
-							release = retainInputs.apply(SELF);
-							if (release == null)
-								throw new IllegalArgumentException("retain must acquire the data and return a release callback");
-							break;
-						default:
-							throw new IllegalStateException("Unhandled ownership: " + inputOwnership);
-					}
+					var retained = retainInputs(data, envelope);
+					inputs = retained.data;
+					release = retained.release;
 				}
 				Runnable completionRelease = release;
 				executeAsync(sender, command, inputs).whenComplete((value, ex) -> {
@@ -621,6 +595,46 @@ public class HdApi {
 					finishAsync(sender);
 			}
 		}
+	}
+
+	private static final class RetainedInputs {
+		Map<String, Object> data;
+		Runnable release;
+	}
+
+	private static RetainedInputs retainInputs(Map<String, Object> data, Map<String, Object> envelope) {
+		// The contract describes incoming command data, not the eventual result.
+		String inputOwnership = argument(envelope, "ownership", String.class, true);
+		if (inputOwnership == null)
+			inputOwnership = "copy";
+		if (!inputOwnership.equals("copy") && !inputOwnership.equals("transfer") && !inputOwnership.equals("borrow"))
+			throw new IllegalArgumentException("Expected ownership to be copy, transfer or borrow");
+		if (envelope.containsKey("release"))
+			throw new IllegalArgumentException("Use ownership=borrow with a retain function returning a release callback");
+		@SuppressWarnings("unchecked")
+		Function<String, Runnable> retainInputs = argument(envelope, "retain", Function.class, true);
+		if (inputOwnership.equals("borrow") != (retainInputs != null))
+			throw new IllegalArgumentException("ownership=borrow requires retain; other ownership modes must omit it");
+		Object target = envelope.get("target");
+		if (inputOwnership.equals("transfer") && target != null && !SELF.equals(target))
+			throw new IllegalArgumentException("Transferred data requires a single recipient");
+		var retained = new RetainedInputs();
+		retained.data = data;
+		switch (inputOwnership) {
+			case "copy":
+				retained.data = ApiData.copy(data);
+				break;
+			case "transfer":
+				break;
+			case "borrow":
+				retained.release = retainInputs.apply(SELF);
+				if (retained.release == null)
+					throw new IllegalArgumentException("retain must acquire the data and return a release callback");
+				break;
+			default:
+				throw new IllegalStateException("Unhandled ownership: " + inputOwnership);
+		}
+		return retained;
 	}
 
 	private void cleanupResult(String sender, Command command, Object id, AsyncResult result, Runnable inputRelease) {
