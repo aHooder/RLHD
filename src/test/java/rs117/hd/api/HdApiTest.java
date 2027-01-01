@@ -330,6 +330,17 @@ public class HdApiTest {
 	}
 
 	@Test
+	public void capabilitiesListsSupportedOperations() {
+		post(from("a"), "command:capabilities:1");
+		var reply = inbox.only();
+		assertEquals("result:capabilities:1", messageName(reply));
+		var commands = (Map<?, ?>) payload(reply).get("commands");
+		assertEquals(Map.of("async", false, "result", true), commands.get("ping"));
+		assertTrue(commands.containsKey("capabilities"));
+		assertEquals(Set.of("startup", "shutdown"), payload(reply).get("events"));
+	}
+
+	@Test
 	public void missingSenderIsReportedToEveryone() {
 		post(HdApi.NAMESPACE + ":", "command:ping");
 		var reply = inbox.only();

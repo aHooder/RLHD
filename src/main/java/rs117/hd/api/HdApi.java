@@ -6,6 +6,7 @@ import java.awt.Color;
 import java.util.ArrayDeque;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -23,19 +24,55 @@ import rs117.hd.model.PluginModelRegistry;
 import rs117.hd.scene.PluginAtmosphereRegistry;
 
 /**
- * Transport over RuneLite's EventBus using namespace "117hd:v1" and fixed operation names such as "command:ping".
- * The envelope contains sender, target (omitted means HD, "*" means broadcast), id, and a data map.
- * IDs are nonempty strings or Integer/Long values and required for async commands. Replies echo the ID.
- * Routing identities are not authenticated. Broadcast errors are returned to the sender; replies are terminal.
- * Envelopes and synchronous payloads are borrowed until callbacks return. Copy anything retained.
- * Async execution snapshots the map, not its mutable values, which need command-specific ownership.
- * Sync execution runs on the posting thread. Async replies from an earlier HD session are suppressed.
- * Subscriptions indicate demand: an event is broadcast once when subscribed, rather than targeted to each subscriber.
- * Startup/shutdown are unconditional broadcasts. Shutdown clears subscriptions and settings.
+ * Transport over RuneLite's EventBus. Namespace is always "117hd:v1"; names are fixed, e.g. "command:ping",
+ * "result:ping", "subscribe:startup" or "error:protocol". The envelope has these fields:
+ * - sender: nonempty plugin ID, other than "*"; IDs are routing labels, not authenticated identities.
+ * - target: plugin ID or "*" for broadcast; omitted means 117 HD.
+ * - id: optional nonempty String, Integer or Long, echoed in replies. Required for asynchronous commands.
+ * - data: optional {@code Map<String, Object>} containing the operation's arguments or result.
+ * Errors, including broadcast-command errors, are returned to the sender. Their data contains "request" (the
+ * original message name) and "message" (printable explanation); the error name identifies the error category.
+ * Results and errors never elicit errors. Unknown envelope/result fields must be ignored for forward compatibility.
+ * <pre>{@code
+ * eventBus.post(new PluginMessage("117hd:v1", "command:ping", Map.of("sender", "my-plugin", "id", 1L)));
+ * // Response: namespace "117hd:v1", name "result:ping", envelope
+ * // {sender: "117hd", target: "my-plugin", id: 1L, data: {}}
+ * }</pre>
+ * <p>
+ * Envelopes and payloads are borrowed until the receiving callback returns. Do not mutate them or retain them:
+ * copy what you need before returning. HD pools outgoing envelopes per thread and nesting depth, exposing them
+ * through read-only maps. For asynchronous execution HD copies the argument map, not its referenced objects;
+ * commands must specify ownership of mutable values such as arrays and models separately. Until a command defines
+ * a borrowing/release contract, asynchronous values must be immutable or independently owned by the receiver.
+ * A reply timeout or shutdown is not proof that an asynchronous reader has stopped using a value.
+ * Future zero-copy commands must release borrowed inputs after their last access, including failure/cancellation,
+ * independently of whether a reply is sent. Retention across frames/scenes needs an explicit lifetime of its own.
+ * <p>
+ * Synchronous commands run on the posting thread and finish before post returns. Asynchronous commands report
+ * completion on the completing thread. A command requiring the client thread should reject other callers or be
+ * explicitly asynchronous; implicitly blocking a worker on the client thread can deadlock rendering. Document and
+ * assert thread requirements in each implementation. Completion means the command has applied its documented
+ * effect, not necessarily that a frame displaying it has rendered. Async commands always return a terminal result
+ * or error while their session remains active, even if their result has no fields.
+ * Nested calls are allowed. Do not post or wait for callbacks while holding a lock another caller may need.
+ * Concurrent posting threads have no global delivery order; callbacks must not wait for a later client frame.
+ * Request IDs should be unique across restarts while old replies can still arrive. Clear pending requests on
+ * shutdown and ignore unmatched replies. IDs correlate requests; they do not deduplicate repeated commands.
+ * Broadcast requests can produce multiple replies, one per recipient. HD suppresses asynchronous replies from an
+ * earlier HD session, but this does not cancel work already running. Async implementations must prevent old work
+ * from changing a new session's state. Requests posted after restart belong to the new session, even if prepared
+ * earlier: callers must discard queued requests on shutdown when that would be inappropriate.
+ * <p>
+ * Startup and shutdown events are broadcast unconditionally. Other sendEvent calls broadcast once if anyone is
+ * subscribed. Subscriptions indicate demand, not exclusive delivery: recipients must filter broadcast events.
+ * Subscribe/unsubscribe are idempotent. Subscriptions and resource handles are session-scoped: resubscribe and
+ * recreate resources after startup. Reset removes the sender's subscriptions and settings.
+ * Internal HdEvent payloads follow the same borrowed lifetime as PluginMessage payloads.
  * <p>
  * Commands:
  * - ping: no parameters. Synchronous, answered with an empty result. Lets a plugin check that 117 HD is running with
  *   this version of the API.
+ * - capabilities: no parameters. Synchronous, returns supported command names with async/result flags and event names.
  * - setObjectId: "models" is a {@link Model}[], "objectId" the object ID whose model override they should be drawn
  *   with, or -1 to clear the sender's own assignments. The optional "uvModel" is the same model at rest, with the
  *   same vertices and faces, to generate UVs from. Synchronous, no result. See {@link PluginModelRegistry}.
@@ -82,6 +119,7 @@ public class HdApi {
 	@RequiredArgsConstructor
 	public enum Command {
 		ping(false, true),
+		capabilities(false, true),
 		setObjectId(false, false),
 		setUnlit(false, false),
 		setFog(false, false),
@@ -146,14 +184,21 @@ public class HdApi {
 	}
 
 	private static final Map<String, Request> REQUESTS = new HashMap<>();
+	private static final Map<String, Object> CAPABILITIES;
 	static {
-		for (Command command : Command.values())
+		var commands = new HashMap<String, Object>();
+		var events = new HashSet<String>();
+		for (Command command : Command.values()) {
 			REQUESTS.put(command.requestName, new Request(Type.command, command));
+			commands.put(command.name(), Map.of("async", command.isAsync, "result", command.expectsResult || command.isAsync));
+		}
 		for (Event event : Event.values()) {
+			events.add(event.name());
 			REQUESTS.put("subscribe:" + event.name(), new Request(Type.subscribe, event));
 			REQUESTS.put("unsubscribe:" + event.name(), new Request(Type.unsubscribe, event));
 			REQUESTS.put(event.messageName, new Request(Type.event, event));
 		}
+		CAPABILITIES = Map.of("commands", Map.copyOf(commands), "events", Set.copyOf(events));
 	}
 
 	private static final class Outbound {
@@ -348,6 +393,8 @@ public class HdApi {
 		switch (command) {
 			case ping:
 				break;
+			case capabilities:
+				return CAPABILITIES;
 			case setObjectId:
 				pluginModels.setObjectId(
 					sender,
