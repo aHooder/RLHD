@@ -563,22 +563,24 @@ public class HdApi {
 							}
 						}
 					});
+					boolean admitted = enter(requestSession);
 					try {
-						if (enter(requestSession)) {
-							try {
-								if (ex == null) {
-									send(sender, command.resultName, id, value == null ? Map.of() : value.data, lease);
-								} else {
-									complete(sender, command, id, null, ex);
-								}
-							} finally {
-								leave(requestSession);
+						if (admitted) {
+							if (ex == null) {
+								send(sender, command.resultName, id, value == null ? Map.of() : value.data, lease);
+							} else {
+								complete(sender, command, id, null, ex);
 							}
 						}
 					} catch (Exception failure) {
 						log.warn("Unable to deliver API completion for {} from {} (id={})", command, sender, id, failure);
 					} finally {
-						lease.release();
+						try {
+							lease.release();
+						} finally {
+							if (admitted)
+								leave(requestSession);
+						}
 					}
 				});
 				release = null; // Completion now owns the lease, including when it ran inline.

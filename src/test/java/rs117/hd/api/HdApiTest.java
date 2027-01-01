@@ -1283,4 +1283,24 @@ public class HdApiTest {
 			pending.complete(new HdApi.AsyncResult(Map.of(), null));
 	}
 
+	@Test
+	public void defaultResultCleanupFinishesBeforeShutdownNotification() {
+		var cleaned = new java.util.concurrent.atomic.AtomicBoolean();
+		var listener = eventBus.register(PluginMessage.class, message -> {
+			if (message.getName().equals("result:ping")) {
+				api.shutDown();
+			} else if (message.getName().equals("event:shutdown")) {
+				assertTrue(cleaned.get());
+			}
+		}, 10);
+		try {
+			post(from("a"), "command:ping:1", Map.of("later", true));
+			api.pending.get(0).complete(new HdApi.AsyncResult(Map.of(), () -> cleaned.set(true)));
+			assertTrue(api.isStopped());
+			assertTrue(cleaned.get());
+		} finally {
+			eventBus.unregister(listener);
+		}
+	}
+
 }
