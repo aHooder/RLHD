@@ -10,6 +10,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.CopyOnWriteArrayList;
 import net.runelite.api.Model;
 import net.runelite.client.eventbus.EventBus;
@@ -61,6 +62,8 @@ public class HdApiTest {
 
 		@Override
 		CompletableFuture<Map<String, Object>> executeAsync(String sender, Command command, Map<String, Object> data) {
+			if (command == Command.pingAsync)
+				return super.executeAsync(sender, command, data);
 			asyncInputs.add(data);
 			if (command == Command.ping && data.containsKey("later")) {
 				var future = new CompletableFuture<Map<String, Object>>();
@@ -103,6 +106,8 @@ public class HdApiTest {
 
 	private final List<Throwable> busErrors = new CopyOnWriteArrayList<>();
 	private EventBus eventBus;
+	private ScheduledExecutorService executor;
+	private final List<Runnable> asyncTasks = new CopyOnWriteArrayList<>();
 	private TestHdApi api;
 	private PluginModelRegistry registry;
 	private PluginAtmosphereRegistry fogRegistry;
@@ -111,7 +116,15 @@ public class HdApiTest {
 	@Before
 	public void setUp() {
 		eventBus = new EventBus(busErrors::add);
-		var injector = Guice.createInjector(binder -> binder.bind(EventBus.class).toInstance(eventBus));
+		executor = mock(ScheduledExecutorService.class);
+		org.mockito.Mockito.doAnswer(invocation -> {
+			asyncTasks.add(invocation.getArgument(0));
+			return null;
+		}).when(executor).execute(org.mockito.ArgumentMatchers.any(Runnable.class));
+		var injector = Guice.createInjector(binder -> {
+			binder.bind(EventBus.class).toInstance(eventBus);
+			binder.bind(ScheduledExecutorService.class).toInstance(executor);
+		});
 		api = injector.getInstance(TestHdApi.class);
 		registry = injector.getInstance(PluginModelRegistry.class);
 		fogRegistry = injector.getInstance(PluginAtmosphereRegistry.class);
@@ -1110,6 +1123,76 @@ public class HdApiTest {
 	@Test
 	public void resetIsNotSupported() {
 		post(from("a"), "command:reset:1");
+		assertEquals("error:protocol:1", messageName(inbox.only()));
+	}
+
+	@Test
+	public void asyncPingRetainsInputsUntilAfterReplyDelivery() {
+		var references = new java.util.concurrent.atomic.AtomicInteger(1);
+		int[] values = { 1, 2, 3 };
+		var envelope = new HashMap<>(request(from("a"), "command:pingAsync:1", Map.of("values", values)).getData());
+		envelope.put("retain", (Runnable) references::incrementAndGet);
+		envelope.put("release", (Runnable) references::decrementAndGet);
+		var listener = eventBus.register(PluginMessage.class, message -> {
+			if (message.getName().equals("result:pingAsync")) {
+				assertEquals(1, references.get());
+				assertSame(values, payload(message).get("values"));
+			}
+		}, 10);
+		try {
+			eventBus.post(new PluginMessage(HdApi.NAMESPACE, "command:pingAsync", envelope));
+			assertEquals(2, references.get());
+			references.decrementAndGet(); // Caller releases its reference after post returns.
+			assertTrue(inbox.messages.isEmpty());
+			asyncTasks.remove(0).run();
+			assertEquals("result:pingAsync:1", messageName(inbox.only()));
+			assertEquals(0, references.get());
+		} finally {
+			eventBus.unregister(listener);
+		}
+	}
+
+	@Test
+	public void asyncPingReleasesInputsAfterRestartWithoutReplying() {
+		var references = new java.util.concurrent.atomic.AtomicInteger();
+		var envelope = new HashMap<>(request(from("a"), "command:pingAsync:1", Map.of()).getData());
+		envelope.put("retain", (Runnable) references::incrementAndGet);
+		envelope.put("release", (Runnable) references::decrementAndGet);
+		eventBus.post(new PluginMessage(HdApi.NAMESPACE, "command:pingAsync", envelope));
+		assertEquals(1, references.get());
+		api.shutDown();
+		api.startUp();
+		inbox.messages.clear();
+		asyncTasks.remove(0).run();
+		assertEquals(0, references.get());
+		assertTrue(inbox.messages.isEmpty());
+	}
+
+	@Test
+	public void rejectedAsyncSchedulingReleasesInputs() {
+		org.mockito.Mockito.doThrow(new java.util.concurrent.RejectedExecutionException("rejected"))
+			.when(executor).execute(org.mockito.ArgumentMatchers.any(Runnable.class));
+		var retains = new java.util.concurrent.atomic.AtomicInteger();
+		var releases = new java.util.concurrent.atomic.AtomicInteger();
+		var envelope = new HashMap<>(request(from("a"), "command:pingAsync:1", Map.of()).getData());
+		envelope.put("retain", (Runnable) retains::incrementAndGet);
+		envelope.put("release", (Runnable) releases::incrementAndGet);
+		eventBus.post(new PluginMessage(HdApi.NAMESPACE, "command:pingAsync", envelope));
+		assertEquals(1, retains.get());
+		assertEquals(1, releases.get());
+		assertEquals("error:exception:1", messageName(inbox.only()));
+	}
+
+	@Test
+	public void failedAsyncExecutionReleasesInputs() {
+		api.pingIsAsync = true;
+		var releases = new java.util.concurrent.atomic.AtomicInteger();
+		var envelope = new HashMap<>(request(from("a"), "command:ping:1", Map.of("later", true)).getData());
+		envelope.put("retain", (Runnable) () -> {});
+		envelope.put("release", (Runnable) releases::incrementAndGet);
+		eventBus.post(new PluginMessage(HdApi.NAMESPACE, "command:ping", envelope));
+		api.pending.get(0).completeExceptionally(new IllegalArgumentException("invalid"));
+		assertEquals(1, releases.get());
 		assertEquals("error:protocol:1", messageName(inbox.only()));
 	}
 

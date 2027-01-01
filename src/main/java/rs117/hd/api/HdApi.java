@@ -11,6 +11,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ScheduledExecutorService;
 import javax.annotation.Nullable;
 import javax.inject.Inject;
 import javax.inject.Singleton;
@@ -30,6 +31,7 @@ import rs117.hd.scene.PluginAtmosphereRegistry;
  * - target: plugin ID or "*" for broadcast; omitted means 117 HD.
  * - id: optional nonempty String, Integer or Long, echoed in replies. Required for asynchronous commands.
  * - data: optional {@code Map<String, Object>} containing the operation's arguments or result.
+ * - retain/release: optional paired Runnables for async input borrowing, described below.
  * Errors, including broadcast-command errors, are returned to the sender. Their data contains "request" (the
  * original message name) and "message" (printable explanation); the error name identifies the error category.
  * Results and errors never elicit errors. Unknown envelope/result fields must be ignored for forward compatibility.
@@ -42,11 +44,17 @@ import rs117.hd.scene.PluginAtmosphereRegistry;
  * Envelopes and payloads are borrowed until the receiving callback returns. Do not mutate them or retain them:
  * copy what you need before returning. HD pools outgoing envelopes per thread and nesting depth, exposing them
  * through read-only maps. For asynchronous execution HD copies the argument map, not its referenced objects;
- * commands must specify ownership of mutable values such as arrays and models separately. Until a command defines
- * a borrowing/release contract, asynchronous values must be immutable or independently owned by the receiver.
- * A reply timeout or shutdown is not proof that an asynchronous reader has stopped using a value.
- * Future zero-copy commands must release borrowed inputs after their last access, including failure/cancellation,
- * independently of whether a reply is sent. Retention across frames/scenes needs an explicit lifetime of its own.
+ * commands must specify ownership of mutable values such as arrays and models separately. Async mutable inputs may
+ * supply retain/release Runnables in the envelope: retain runs synchronously before scheduling, and release runs
+ * exactly once after the last access, including reply dispatch, failure, and completion after shutdown. Retain must
+ * either succeed or throw without acquiring ownership. Release must be thread-safe and may run on any completing
+ * thread, including the posting thread. Both callbacks must be nonblocking. No callback runs under an API lock.
+ * The caller keeps its own reference until post returns. Each receiving peer acquires its own reference, so this
+ * also works for broadcasts and when HD is stopped (no acquisition). The owner can recycle data at reference count
+ * zero; it must not mutate data while any borrower holds a reference. Async calls without callbacks require
+ * immutable or independently owned values. A timeout/shutdown alone does not release a running reader's lease.
+ * Future async implementations must complete their future only after workers stop accessing inputs: cancelling a
+ * CompletableFuture alone does not stop its worker. Long-lived scene/frame resources need a separate contract.
  * <p>
  * Synchronous commands run on the posting thread and finish before post returns. Asynchronous commands report
  * completion on the completing thread. A command requiring the client thread should reject other callers or be
@@ -74,6 +82,7 @@ import rs117.hd.scene.PluginAtmosphereRegistry;
  * Commands:
  * - ping: no parameters. Synchronous, answered with an empty result. Lets a plugin check that 117 HD is running with
  *   this version of the API.
+ * - pingAsync: echoes the data map from RuneLite's executor, exercising async completion and input borrowing.
  * - capabilities: no parameters. Synchronous, returns supported command names with async/result flags and event names.
  * - setObjectId: "models" is a {@link Model}[], "objectId" the object ID whose model override they should be drawn
  *   with, or -1 to clear the sender's own assignments. The optional "uvModel" is the same model at rest, with the
@@ -120,6 +129,7 @@ public class HdApi {
 	@RequiredArgsConstructor
 	public enum Command {
 		ping(false, true),
+		pingAsync(true, true),
 		capabilities(false, true),
 		setObjectId(false, false),
 		setUnlit(false, false),
@@ -166,6 +176,9 @@ public class HdApi {
 
 	@Inject
 	private EventBus eventBus;
+
+	@Inject
+	private ScheduledExecutorService executor;
 
 	@Inject
 	private PluginModelRegistry pluginModels;
@@ -400,7 +413,7 @@ public class HdApi {
 					fail(sender, Error.protocol, null, name, "Asynchronous commands require an id");
 					return;
 				}
-				run(requestSession, sender, command, id, data);
+				run(requestSession, sender, command, id, data, envelope);
 				break;
 			default:
 				throw new IllegalStateException("Unexpected request type: " + request.type);
@@ -437,25 +450,58 @@ public class HdApi {
 		}
 	}
 
-	private void run(Session requestSession, String sender, Command command, @Nullable Object id, Map<String, Object> data) {
+	private void run(Session requestSession, String sender, Command command, @Nullable Object id,
+		Map<String, Object> data, Map<String, Object> envelope) {
+		Runnable release = null;
 		try {
+			Runnable retain = argument(envelope, "retain", Runnable.class, true);
+			Runnable onRelease = argument(envelope, "release", Runnable.class, true);
+			if ((retain == null) != (onRelease == null))
+				throw new IllegalArgumentException("Supply both retain and release, or neither");
 			if (isAsync(command)) {
-				// The caller may reuse its map as soon as post returns. Mutable values need command-specific ownership.
+				if (retain != null) {
+					retain.run();
+					release = onRelease;
+				}
+				// Only the map is copied. A lease protects mutable values until reply dispatch has finished.
+				Runnable completionRelease = release;
 				executeAsync(sender, command, new HashMap<>(data)).whenComplete((value, ex) -> {
-					if (!enter(requestSession))
-						return;
 					try {
-						complete(sender, command, id, value, ex);
+						if (enter(requestSession)) {
+							try {
+								complete(sender, command, id, value, ex);
+							} finally {
+								leave(requestSession);
+							}
+						}
+					} catch (Exception failure) {
+						log.warn("Unable to deliver API completion for {} from {} (id={})", command, sender, id, failure);
 					} finally {
-						leave(requestSession);
+						releaseInputs(sender, command, id, completionRelease);
 					}
 				});
+				release = null; // Completion now owns the lease, including when it ran inline.
 			} else {
+				if (retain != null)
+					throw new IllegalArgumentException("retain/release are only supported for asynchronous commands");
 				Map<String, Object> value = execute(sender, command, data);
 				complete(sender, command, id, value, null);
 			}
 		} catch (Exception ex) {
 			complete(sender, command, id, null, ex);
+		} finally {
+			// Covers executor rejection and any other failure before completion takes ownership.
+			releaseInputs(sender, command, id, release);
+		}
+	}
+
+	private void releaseInputs(String sender, Command command, Object id, @Nullable Runnable release) {
+		if (release == null)
+			return;
+		try {
+			release.run();
+		} catch (Exception ex) {
+			log.warn("Unable to release API inputs for {} from {} (id={})", command, sender, id, ex);
 		}
 	}
 
@@ -473,6 +519,8 @@ public class HdApi {
 	}
 
 	CompletableFuture<Map<String, Object>> executeAsync(String sender, Command command, Map<String, Object> data) {
+		if (command == Command.pingAsync)
+			return CompletableFuture.supplyAsync(() -> data, executor);
 		throw new UnsupportedOperationException("No asynchronous implementation for " + command);
 	}
 

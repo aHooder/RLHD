@@ -11,6 +11,7 @@ import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CyclicBarrier;
@@ -41,6 +42,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.Mockito.mock;
 import static rs117.hd.api.HdApiTest.plainModel;
 
 /**
@@ -61,7 +63,10 @@ public class HdApiThreadingTest {
 	@Before
 	public void setUp() {
 		eventBus = new EventBus(busErrors::add);
-		var injector = Guice.createInjector(binder -> binder.bind(EventBus.class).toInstance(eventBus));
+		var injector = Guice.createInjector(binder -> {
+			binder.bind(EventBus.class).toInstance(eventBus);
+			binder.bind(ScheduledExecutorService.class).toInstance(mock(ScheduledExecutorService.class));
+		});
 		api = injector.getInstance(HdApiTest.TestHdApi.class);
 		registry = injector.getInstance(PluginModelRegistry.class);
 		fogRegistry = injector.getInstance(PluginAtmosphereRegistry.class);
