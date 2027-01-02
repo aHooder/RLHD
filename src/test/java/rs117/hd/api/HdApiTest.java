@@ -5,6 +5,7 @@ import java.awt.Color;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Array;
 import java.lang.reflect.Proxy;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -21,6 +22,7 @@ import org.junit.Before;
 import org.junit.Test;
 import rs117.hd.model.PluginModelRegistry;
 import rs117.hd.scene.PluginAtmosphereRegistry;
+import rs117.hd.scene.PluginResourcePackRegistry;
 import rs117.hd.scene.environments.Environment;
 import rs117.hd.utils.ColorUtils;
 
@@ -85,6 +87,7 @@ public class HdApiTest {
 	 */
 	public static class Inbox {
 		final List<PluginMessage> messages = new CopyOnWriteArrayList<>();
+		int resourcePackChanges;
 		final List<HdSubscriptionChanged> subscriptionChanges = new CopyOnWriteArrayList<>();
 
 		@Subscribe
@@ -96,6 +99,11 @@ public class HdApiTest {
 		@Subscribe
 		public void onHdSubscriptionChanged(HdSubscriptionChanged event) {
 			subscriptionChanges.add(new HdSubscriptionChanged(event.event, Set.copyOf(event.subscribers)));
+		}
+
+		@Subscribe
+		public void onPluginResourcePacksChanged(PluginResourcePackRegistry.PluginResourcePacksChanged event) {
+			resourcePackChanges++;
 		}
 
 		PluginMessage only() {
@@ -112,6 +120,7 @@ public class HdApiTest {
 	private TestHdApi api;
 	private PluginModelRegistry registry;
 	private PluginAtmosphereRegistry fogRegistry;
+	private PluginResourcePackRegistry resourcePacks;
 	private Inbox inbox;
 
 	@Before
@@ -132,6 +141,7 @@ public class HdApiTest {
 		api = injector.getInstance(TestHdApi.class);
 		registry = injector.getInstance(PluginModelRegistry.class);
 		fogRegistry = injector.getInstance(PluginAtmosphereRegistry.class);
+		resourcePacks = injector.getInstance(PluginResourcePackRegistry.class);
 		inbox = new Inbox();
 		eventBus.register(inbox);
 		api.startUp();
@@ -219,6 +229,34 @@ public class HdApiTest {
 		Environment to = area.copy();
 		fogRegistry.applyTo(area.copy(), to, true);
 		return to;
+	}
+
+	@Test
+	public void resourcePacksCopyInputsAndClearOnlyTheirSender() {
+		var disabled = new ArrayList<>(List.of("STONE"));
+		post(from("a"), "command:setResourcePacks", Map.of("disabledMaterials", disabled, "tzhaarReskin", true));
+		disabled.clear();
+		assertTrue(resourcePacks.isMaterialDisabled("stone"));
+		assertTrue(resourcePacks.isTzhaarReskin());
+		post(from("b"), "command:setResourcePacks", Map.of("disabledMaterials", List.of("wood")));
+		post(from("a"), "command:setResourcePacks");
+		assertFalse(resourcePacks.isMaterialDisabled("stone"));
+		assertTrue(resourcePacks.isMaterialDisabled("wood"));
+		assertFalse(resourcePacks.isTzhaarReskin());
+		assertTrue(inbox.messages.isEmpty());
+		assertEquals(3, inbox.resourcePackChanges);
+		post(from("a"), "command:setResourcePacks");
+		assertEquals(3, inbox.resourcePackChanges);
+		api.shutDown();
+		assertFalse(resourcePacks.isMaterialDisabled("wood"));
+	}
+
+	@Test
+	public void invalidResourcePackInputLeavesPreviousSettingsIntact() {
+		post(from("a"), "command:setResourcePacks", Map.of("disabledMaterials", List.of("stone")));
+		post(from("a"), "command:setResourcePacks:bad", Map.of("disabledMaterials", List.of(123)));
+		assertEquals("error:protocol:bad", messageName(inbox.only()));
+		assertTrue(resourcePacks.isMaterialDisabled("stone"));
 	}
 
 	@Test

@@ -64,6 +64,9 @@ public class SkyManager {
 	private static final float NIGHT_MOON_PHASE_TILT = -.35f;
 
 	@Inject
+	private PluginResourcePackRegistry resourcePacks;
+
+	@Inject
 	private ClientThread clientThread;
 
 	@Inject
@@ -137,7 +140,7 @@ public class SkyManager {
 	public void startUp() {
 		fileWatcher = SKY_PRESETS_PATH.watch((path, first) -> {
 			try {
-				loadPresets(path);
+				reloadPresets();
 				if (!first)
 					clientThread.invoke(environmentManager::reload);
 			} catch (IOException ex) {
@@ -156,9 +159,10 @@ public class SkyManager {
 		PRESETS = Map.of();
 	}
 
-	private void loadPresets(ResourcePath path) throws IOException {
+	public void reloadPresets() throws IOException {
+		ResourcePath path = SKY_PRESETS_PATH;
 		var gson = plugin.getGson();
-		JsonArray rawDefinitions = path.loadJson(gson, JsonArray.class);
+		JsonArray rawDefinitions = resourcePacks.loadJson(gson, "sky_presets.json", path, JsonArray.class);
 		if (rawDefinitions == null)
 			throw new IOException("Empty or invalid: " + path);
 

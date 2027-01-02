@@ -57,6 +57,7 @@ implicitly dispatch them to the client thread.
 | `setUnlit` | Synchronous, client thread | None |
 | `setFog` | Synchronous, any thread | None |
 | `setLight` | Synchronous, any thread | None |
+| `setResourcePacks` | Synchronous, client thread | None (reload queued) |
 
 `setObjectId` takes `models: Model[]`, `objectId: Integer`, and optional
 `uvModel: Model` (a matching model at rest). `objectId: -1` clears the sender's
@@ -83,6 +84,39 @@ sender's fog also clears its sky cover.
 defaulting to 1, and the same optional `fade`. Both multipliers at 1 clear the
 sender's contribution. The darkest contribution wins. It applies after night
 adaptation, with or without the cycle enabled.
+
+### Resource packs
+
+`setResourcePacks` replaces only the sender's previous pack settings. It accepts:
+
+- `overlay: String`: an existing directory inside `RuneLite.RUNELITE_DIR`.
+  Omitted or empty removes that sender's directory.
+- `disabledMaterials: List<String>`: texture names without extensions, compared
+  case-insensitively. These skip replacement textures, allowing vanilla fallback
+  where available. The list is copied; omitted means empty.
+- `tzhaarReskin: Boolean`: enables the TzHaar reskin in addition to the user's
+  setting. Omitted means false.
+
+An empty data map clears that sender's settings. Other senders retain theirs.
+Texture exclusions are combined, and any sender can enable the TzHaar reskin.
+For files, the most recently submitted overlay has priority. Canonical file paths
+must remain inside the pack directory, including symlink targets.
+
+The directory may contain `materials.json`, `water_types.json`,
+`tile_overrides.json`, `model_overrides.json`, `sky_presets.json`,
+`environments.json`, and `lights.json`. Each supplied JSON file replaces the
+**whole file**: peers must merge definitions beforehand, retaining required
+built-in definitions. Missing files fall back to earlier peers, then the normal
+asset paths. Textures live under `materials/<texture-name>.png` or `.jpg`.
+Unreadable or unparseable files fall back with a warning; this is not transactional
+validation of all cross-file references or normalization rules.
+
+Acceptance queues a reload through the usual config-processing path. It does not
+mean GPU uploads or scene rebuilding have completed. Multiple submissions before
+processing coalesce; freeze frame defers processing. Reloading can be expensive,
+so this command is not suitable for per-frame use. Pack files are neither written
+nor watched: resubmit after modifying them, even if the path is unchanged.
+All peer pack settings are cleared when the API shuts down.
 
 ### Reply policy alternatives
 

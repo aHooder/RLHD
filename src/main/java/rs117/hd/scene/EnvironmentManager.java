@@ -58,6 +58,9 @@ public class EnvironmentManager {
 		.getFile("rlhd.environments-path", () -> path(EnvironmentManager.class, "environments.json"));
 
 	@Inject
+	private PluginResourcePackRegistry resourcePacks;
+
+	@Inject
 	private Client client;
 
 	@Inject
@@ -128,28 +131,30 @@ public class EnvironmentManager {
 	private FileWatcher.UnregisterCallback fileWatcher;
 
 	public void startUp() {
-		fileWatcher = ENVIRONMENTS_PATH.watch((path, first) -> {
-			try (var gamevals = gamevalManager.obtainHandle()) {
-				var newEnvironments = loadEnvironments(path);
-				clientThread.invoke(() -> {
-					swapEnvironments(newEnvironments, gamevals);
+		fileWatcher = ENVIRONMENTS_PATH.watch((path, first) -> reloadDefinitions(first));
+	}
 
-					// Force instant transition during development
-					if (!first)
-						reset();
+	public void reloadDefinitions(boolean first) {
+		try (var gamevals = gamevalManager.obtainHandle()) {
+			var newEnvironments = loadEnvironments(ENVIRONMENTS_PATH);
+			clientThread.invoke(() -> {
+				swapEnvironments(newEnvironments, gamevals);
 
-					var ctx = plugin.getSceneContext();
-					if (ctx != null && client.getGameState().getState() >= GameState.LOGGED_IN.getState())
-						loadSceneEnvironments(ctx);
-				});
-			} catch (Exception ex) {
-				log.error("Failed to load environments:", ex);
-			}
-		});
+				// Force instant transition during development
+				if (!first)
+					reset();
+
+				var ctx = plugin.getSceneContext();
+				if (ctx != null && client.getGameState().getState() >= GameState.LOGGED_IN.getState())
+					loadSceneEnvironments(ctx);
+			});
+		} catch (Exception ex) {
+			log.error("Failed to load environments:", ex);
+		}
 	}
 
 	private Environment[] loadEnvironments(ResourcePath path) throws IOException {
-		Environment[] loaded = path.loadJson(plugin.getGson(), Environment[].class);
+		Environment[] loaded = resourcePacks.loadJson(plugin.getGson(), "environments.json", path, Environment[].class);
 		if (loaded == null)
 			throw new IOException("Empty or invalid: " + path);
 

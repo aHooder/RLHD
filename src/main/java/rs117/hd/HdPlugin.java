@@ -114,6 +114,7 @@ import rs117.hd.scene.LightManager;
 import rs117.hd.scene.MaterialManager;
 import rs117.hd.scene.MinimapManager;
 import rs117.hd.scene.ModelOverrideManager;
+import rs117.hd.scene.PluginResourcePackRegistry;
 import rs117.hd.scene.ProceduralGenerator;
 import rs117.hd.scene.SceneContext;
 import rs117.hd.scene.SkyManager;
@@ -306,6 +307,9 @@ public class HdPlugin extends Plugin {
 
 	@Inject
 	private MinimapManager minimapManager;
+
+	@Inject
+	private PluginResourcePackRegistry resourcePacks;
 
 	@Inject
 	private NpcDisplacementCache npcDisplacementCache;
@@ -1842,7 +1846,7 @@ public class HdPlugin extends Plugin {
 		configGroundBlendingColors = groundBlending.colors;
 		configGroundBlendingTextures = groundBlending.textures;
 		configModelTextures = config.modelTextures();
-		configLegacyTzHaarReskin = config.legacyTzHaarReskin();
+		configLegacyTzHaarReskin = config.legacyTzHaarReskin() || resourcePacks.isTzhaarReskin();
 		configProjectileLights = config.projectileLights();
 		configNpcLights = config.npcLights();
 		configPetLights = config.petLights();
@@ -1946,6 +1950,11 @@ public class HdPlugin extends Plugin {
 		}
 	}
 
+	@Subscribe
+	public void onPluginResourcePacksChanged(PluginResourcePackRegistry.PluginResourcePacksChanged event) {
+		pendingConfigChanges.add(PluginResourcePackRegistry.RELOAD_KEY);
+	}
+
 	public void processPendingConfigChanges() {
 		clientThread.invoke(() -> {
 			if (enableFreezeFrame || pendingConfigChanges.isEmpty())
@@ -1972,6 +1981,7 @@ public class HdPlugin extends Plugin {
 					boolean recreateSceneFbo = false;
 					boolean recreateShadowMapFbo = false;
 					boolean reloadTexturesAndMaterials = false;
+					boolean reloadResourcePacks = false;
 					boolean reloadEnvironments = false;
 					boolean reloadModelOverrides = false;
 					boolean reloadTileOverrides = false;
@@ -2015,6 +2025,11 @@ public class HdPlugin extends Plugin {
 						}
 
 						switch (key) {
+							case PluginResourcePackRegistry.RELOAD_KEY:
+								reloadResourcePacks = true;
+								reloadTexturesAndMaterials = true;
+								reloadScene = true;
+								break;
 							case KEY_EXPANDED_MAP_LOADING_CHUNKS:
 								client.setExpandedMapLoading(configExpandedMapLoadingChunks);
 								// fall-through
@@ -2108,11 +2123,21 @@ public class HdPlugin extends Plugin {
 						renderer.waitUntilIdle();
 
 					if (reloadTexturesAndMaterials) {
+						if (reloadResourcePacks)
+							for (var layer : materialManager.textureLayers)
+								layer.needsUpload = true;
 						materialManager.reload(reloadScene);
 						modelOverrideManager.reload();
 						recompilePrograms = true;
 					} else if (reloadModelOverrides) {
 						modelOverrideManager.reload();
+					}
+
+					if (reloadResourcePacks) {
+						// Material reload also rebuilds water types, ground materials and tile/model overrides.
+						skyManager.reloadPresets();
+						environmentManager.reloadDefinitions(false);
+						lightManager.reloadDefinitions();
 					}
 
 					if (reloadTileOverrides)

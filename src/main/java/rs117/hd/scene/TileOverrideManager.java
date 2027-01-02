@@ -40,6 +40,9 @@ public class TileOverrideManager {
 	public static TileOverride[] OVERRIDES;
 
 	@Inject
+	private PluginResourcePackRegistry resourcePacks;
+
+	@Inject
 	private Client client;
 
 	@Inject
@@ -76,7 +79,7 @@ public class TileOverrideManager {
 			sceneManager.getLoadingLock().lock();
 			sceneManager.completeAllStreaming();
 
-			TileOverride[] allOverrides = TILE_OVERRIDES_PATH.loadJson(plugin.getGson(), TileOverride[].class);
+			TileOverride[] allOverrides = resourcePacks.loadJson(plugin.getGson(), "tile_overrides.json", TILE_OVERRIDES_PATH, TileOverride[].class);
 			if (allOverrides == null)
 				throw new IOException("Empty or invalid: " + TILE_OVERRIDES_PATH);
 

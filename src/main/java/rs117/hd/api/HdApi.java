@@ -6,6 +6,8 @@ import java.util.Collections;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -24,6 +26,7 @@ import net.runelite.client.eventbus.Subscribe;
 import net.runelite.client.events.PluginMessage;
 import rs117.hd.model.PluginModelRegistry;
 import rs117.hd.scene.PluginAtmosphereRegistry;
+import rs117.hd.scene.PluginResourcePackRegistry;
 
 /**
  * PluginMessage transport for 117 HD. Protocol, ownership and command contracts are documented in API.md.
@@ -70,6 +73,7 @@ public class HdApi {
 		setUnlit(VOID | CLIENT_THREAD),
 		setFog(VOID),
 		setLight(VOID),
+		setResourcePacks(VOID | CLIENT_THREAD),
 		;
 
 		final String requestName = "command:" + name();
@@ -118,6 +122,9 @@ public class HdApi {
 
 	@Inject
 	private PluginAtmosphereRegistry pluginAtmosphere;
+
+	@Inject
+	private PluginResourcePackRegistry resourcePacks;
 
 	private final Map<Event, HdSubscriptionChanged> subscriptions = new EnumMap<>(Event.class);
 
@@ -422,6 +429,7 @@ public class HdApi {
 			subscriptions.get(event).subscribers.clear();
 		pluginModels.clear();
 		pluginAtmosphere.clear();
+		resourcePacks.clear();
 	}
 
 	public boolean hasSubscriberFor(Event event) {
@@ -771,6 +779,23 @@ public class HdApi {
 				);
 				break;
 			}
+			case setResourcePacks: {
+				String overlay = argument(data, "overlay", String.class, true);
+				Boolean tzhaarReskin = argument(data, "tzhaarReskin", Boolean.class, true);
+				List<?> disabled = argument(data, "disabledMaterials", List.class, true);
+				Set<String> names = new HashSet<>();
+				if (disabled != null) {
+					for (Object name : disabled) {
+						if (!(name instanceof String) || ((String) name).isEmpty())
+							throw new IllegalArgumentException("disabledMaterials must contain nonempty texture names");
+						names.add(((String) name).toLowerCase(Locale.ROOT));
+					}
+				}
+				if (resourcePacks.setOverlay(sender, overlay, Boolean.TRUE.equals(tzhaarReskin), names))
+					eventBus.post(new PluginResourcePackRegistry.PluginResourcePacksChanged());
+				break;
+			}
+
 			default:
 				throw new UnsupportedOperationException("No synchronous implementation for " + command);
 		}

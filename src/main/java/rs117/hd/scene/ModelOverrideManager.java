@@ -31,6 +31,9 @@ public class ModelOverrideManager {
 		.getFile("rlhd.model-overrides-path", () -> path(ModelOverrideManager.class, "model_overrides.json"));
 
 	@Inject
+	private PluginResourcePackRegistry resourcePacks;
+
+	@Inject
 	private ClientThread clientThread;
 
 	@Inject
@@ -61,7 +64,7 @@ public class ModelOverrideManager {
 					sceneManager.getLoadingLock().lock();
 					sceneManager.completeAllStreaming();
 
-					ModelOverride[] parsedOverrides = path.loadJson(plugin.getGson(), ModelOverride[].class);
+					ModelOverride[] parsedOverrides = resourcePacks.loadJson(plugin.getGson(), "model_overrides.json", path, ModelOverride[].class);
 					if (parsedOverrides == null)
 						throw new IOException("Empty or invalid: " + path);
 

@@ -67,6 +67,9 @@ public class MaterialManager {
 		.getFile("rlhd.materials-path", () -> path(MaterialManager.class, "materials.json"));
 
 	@Inject
+	private PluginResourcePackRegistry resourcePacks;
+
+	@Inject
 	private Client client;
 
 	@Inject
@@ -179,7 +182,7 @@ public class MaterialManager {
 		// so we parse the JSON manually into a JsonArray, which we can process to copy default
 		// values from parent materials in the correct order.
 		var gson = plugin.getGson();
-		var rawMaterials = path.loadJson(gson, JsonArray.class);
+		var rawMaterials = resourcePacks.loadJson(gson, "materials.json", path, JsonArray.class);
 		if (rawMaterials == null)
 			throw new IOException("Empty or invalid: " + path);
 

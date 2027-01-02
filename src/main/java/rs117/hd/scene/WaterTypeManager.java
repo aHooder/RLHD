@@ -49,6 +49,9 @@ public class WaterTypeManager {
 		.getFile("rlhd.water-types-path", () -> path(WaterTypeManager.class, "water_types.json"));
 
 	@Inject
+	private PluginResourcePackRegistry resourcePacks;
+
+	@Inject
 	private ClientThread clientThread;
 
 	@Inject
@@ -79,7 +82,7 @@ public class WaterTypeManager {
 				sceneManager.getLoadingLock().lock();
 				sceneManager.completeAllStreaming();
 
-				var rawWaterTypes = path.loadJson(plugin.getGson(), WaterType[].class);
+				var rawWaterTypes = resourcePacks.loadJson(plugin.getGson(), "water_types.json", path, WaterType[].class);
 				if (rawWaterTypes == null)
 					throw new IOException("Empty or invalid: " + path);
 				log.debug("Loaded {} water types", rawWaterTypes.length);

@@ -56,6 +56,9 @@ public class TextureManager {
 		.getFolder("rlhd.texture-path", () -> path(TextureManager.class, "textures"));
 
 	@Inject
+	private PluginResourcePackRegistry resourcePacks;
+
+	@Inject
 	private Client client;
 
 	@Inject
@@ -176,6 +179,18 @@ public class TextureManager {
 
 	@Nullable
 	public BufferedImage loadTexture(String filename) {
+		if (resourcePacks.isMaterialDisabled(filename))
+			return null;
+		for (ResourcePath path : resourcePacks.textures(filename, SUPPORTED_IMAGE_EXTENSIONS)) {
+			try {
+				var image = path.loadImage();
+				if (image != null)
+					return image;
+			} catch (Exception ex) {
+				log.warn("Unable to load resource pack texture {}", path, ex);
+			}
+		}
+
 		for (String ext : SUPPORTED_IMAGE_EXTENSIONS) {
 			ResourcePath path = TEXTURE_PATH.resolve(filename + "." + ext);
 			try {
