@@ -112,6 +112,7 @@ import rs117.hd.scene.GamevalManager;
 import rs117.hd.scene.GroundMaterialManager;
 import rs117.hd.scene.LightManager;
 import rs117.hd.scene.MaterialManager;
+import rs117.hd.scene.MinimapManager;
 import rs117.hd.scene.ModelOverrideManager;
 import rs117.hd.scene.ProceduralGenerator;
 import rs117.hd.scene.SceneContext;
@@ -302,6 +303,9 @@ public class HdPlugin extends Plugin {
 
 	@Inject
 	private HdApi hdApi;
+
+	@Inject
+	private MinimapManager minimapManager;
 
 	@Inject
 	private NpcDisplacementCache npcDisplacementCache;
@@ -771,6 +775,7 @@ public class HdPlugin extends Plugin {
 				skyManager.startUp();
 				environmentManager.startUp();
 				fishingSpotReplacer.startUp();
+				minimapManager.startUp();
 				hdApi.startUp();
 				gammaCalibrationOverlay.initialize();
 				npcDisplacementCache.initialize();
@@ -804,6 +809,7 @@ public class HdPlugin extends Plugin {
 			// Retry on a later client tick rather than blocking callbacks which may need this thread.
 			if (!hdApi.isStopped())
 				return false;
+			minimapManager.shutDown();
 			isActive = false;
 			FileWatcher.destroy();
 

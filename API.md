@@ -223,3 +223,36 @@ until released. Result lease state is not pooled.
 The existing ConcurrentPool adds shared locking and renderer-shutdown coupling;
 it offers no clear advantage over these bounded pools. Expensive payload buffers
 may merit pooling within the command that owns them.
+
+## Minimap terrain colors
+
+Subscribe with `subscribe:minimap` and remove demand with `unsubscribe:minimap`.
+HD broadcasts `event:minimap` once for all subscribers on the client thread after
+lighting is resolved. It describes the current top-level scene for either renderer;
+child worldviews and minimap object icons are not included.
+
+The payload contains:
+
+- `scene`: the RuneLite `Scene` identifying the snapshot; a borrowed engine reference,
+  not something to deep-copy or access from a worker.
+- `sceneOffset`: add this to ordinary scene tile coordinates to index the arrays.
+- `paintColors: int[][][][]`: `[plane][extendedX][extendedY][8]`, with SW, SE, NW,
+  NE packed-HSL colors followed by the four texture-tinted equivalents.
+- `modelColors: int[][][][][]`: `[plane][extendedX][extendedY][face][6]`, with A, B,
+  C packed-HSL colors followed by their texture-tinted equivalents.
+
+Missing paints/models have null tile entries. Model arrays have the actual face
+count, rather than the old branch's fixed six-face allocation. Hidden model faces
+retain `HIDDEN_HSL` (12345678). Hidden paints use their vanilla minimap RGB color.
+Colors approximate tile overrides, water surface colors, texture averages and
+ambient plus directional lighting; they do not reproduce shadows, reflections,
+normal maps or ground blending. Lighting is clamped for the packed-HSL output.
+
+The envelope uses `ownership: "copy"`. Arrays are read-only during delivery and may
+be overwritten on a subsequent update. Copy the arrays you need before returning;
+never retain the envelope or mutate its arrays. This event does not offer a lease.
+Updates are coalesced to at most 10 Hz within a scene, with lighting rounded to 0.01
+per linear RGB channel. A new scene is published immediately on its next rendered
+frame. Subscription changes and top-level zone invalidations rebuild the snapshot.
+No terrain processing occurs without subscribers, and cached data is cleared on
+the next frame after the final unsubscribe or when HD shuts down.

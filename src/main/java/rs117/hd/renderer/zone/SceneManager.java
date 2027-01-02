@@ -31,6 +31,7 @@ import rs117.hd.scene.AreaManager;
 import rs117.hd.scene.EnvironmentManager;
 import rs117.hd.scene.FishingSpotReplacer;
 import rs117.hd.scene.LightManager;
+import rs117.hd.scene.MinimapManager;
 import rs117.hd.scene.ProceduralGenerator;
 import rs117.hd.scene.areas.AABB;
 import rs117.hd.scene.areas.Area;
@@ -78,6 +79,9 @@ public class SceneManager {
 
 	@Inject
 	private EnvironmentManager environmentManager;
+
+	@Inject
+	private MinimapManager minimapManager;
 
 	@Inject
 	private LightManager lightManager;
@@ -373,6 +377,7 @@ public class SceneManager {
 	}
 
 	public void invalidateZone(Scene scene, int zx, int zz) {
+		minimapManager.invalidate(scene);
 		WorldViewContext ctx = getContext(scene);
 		if (ctx == null)
 			return;

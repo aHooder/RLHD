@@ -49,6 +49,7 @@ public class HdApi {
 	}
 
 	public enum Event {
+		minimap,
 		startup,
 		shutdown,
 		;

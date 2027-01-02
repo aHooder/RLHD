@@ -17,6 +17,7 @@ import rs117.hd.opengl.uniforms.UBOGlobal;
 import rs117.hd.overlays.FrameTimer;
 import rs117.hd.overlays.Timer;
 import rs117.hd.scene.EnvironmentManager;
+import rs117.hd.scene.MinimapManager;
 import rs117.hd.scene.PluginAtmosphereRegistry;
 import rs117.hd.scene.SkyManager;
 import rs117.hd.scene.daylight_cycle.SkyConfiguration;
@@ -52,6 +53,9 @@ public class SkyRenderer {
 
 	@Inject
 	private SkyManager skyManager;
+
+	@Inject
+	private MinimapManager minimapManager;
 
 	@Inject
 	private EnvironmentManager environmentManager;
@@ -298,6 +302,7 @@ public class SkyRenderer {
 			multiply(ambientLight, ambientLight, factor);
 			multiply(directionalLight, directionalLight, factor);
 		}
+		minimapManager.update(ambientLight, directionalLight);
 		float effectiveAmbientStrength = linearSrgbLuminance(ambientLight);
 		float effectiveDirectionalStrength = linearSrgbLuminance(directionalLight);
 		divide(ambientLight, ambientLight, effectiveAmbientStrength);

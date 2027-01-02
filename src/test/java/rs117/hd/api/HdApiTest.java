@@ -357,7 +357,25 @@ public class HdApiTest {
 		var commands = (Map<?, ?>) payload(reply).get("commands");
 		assertEquals(Map.of("async", false, "result", true, "clientThread", false, "retainsInputs", false), commands.get("ping"));
 		assertTrue(commands.containsKey("capabilities"));
-		assertEquals(Set.of("startup", "shutdown"), payload(reply).get("events"));
+		assertEquals(Set.of("startup", "shutdown", "minimap"), payload(reply).get("events"));
+	}
+
+	@Test
+	public void minimapIsBroadcastOnceForMultipleSubscribers() {
+		post(from("a"), "subscribe:minimap");
+		post(from("b"), "subscribe:minimap");
+		assertTrue(api.hasSubscriberFor(HdApi.Event.minimap));
+		api.sendEvent(HdApi.Event.minimap, Map.of("sceneOffset", 40));
+		var message = inbox.only();
+		assertEquals("event:minimap", message.getName());
+		assertEquals("*", message.getData().get("target"));
+		assertEquals("copy", message.getData().get("ownership"));
+		inbox.messages.clear();
+		post(from("a"), "unsubscribe:minimap");
+		assertTrue(api.hasSubscriberFor(HdApi.Event.minimap));
+		post(from("b"), "unsubscribe:minimap");
+		api.sendEvent(HdApi.Event.minimap, Map.of());
+		assertTrue(inbox.messages.isEmpty());
 	}
 
 	@Test
